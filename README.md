@@ -26,13 +26,14 @@
 #### 方法A：`git clone` で取得する（Macの方は推奨・権限設定不要）
 ターミナル（Windowsはコマンドプロンプト）で保存先フォルダへ移動し、以下を実行します。Macでも実行権限が自動で付与され、セキュリティ警告も出ません。
 ```bash
-git clone [https://github.com/ragsight/brain3d-stl-pipeline.git](https://github.com/ragsight/brain3d-stl-pipeline.git)
+git clone https://github.com/ragsight/brain3d-stl-pipeline.git
 ```
 
 #### 方法B：ブラウザからZIPでダウンロードする
 GitHubページ右上の **`<> Code` → `Download ZIP`** をクリックし、ダウンロードしたZIPファイルを解凍してください。
 
 > **【Macで方法B（ZIP）を選んだ方のみ・初回だけ実施】**
+>
 > ブラウザからZIPでダウンロードしたファイルは、macOSのセキュリティ仕様により実行ブロックがかかります。以下の手順で初回のみロックを解除してください。
 > 1. **ターミナル**を開き、`cd `（`cd` の後に半角スペース1つ）と入力する。
 > 2. 解凍したフォルダをそのままターミナル画面へドラッグ＆ドロップし、`Enter` を押す。
