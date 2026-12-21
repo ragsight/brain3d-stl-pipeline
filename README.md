@@ -26,7 +26,7 @@
 #### 方法A：`git clone` で取得する（Macの方は推奨・権限設定不要）
 ターミナル（Windowsはコマンドプロンプト）で保存先フォルダへ移動し、以下を実行します。Macでも実行権限が自動で付与され、セキュリティ警告も出ません。
 ```bash
-git clone <https://github.com/ragsight/brain3d-stl-pipeline.git>
+git clone https://github.com/ragsight/brain3d-stl-pipeline.git
 ```
 
 #### 方法B：ブラウザからZIPでダウンロードする
