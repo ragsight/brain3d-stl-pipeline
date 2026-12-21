@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
+caffeinate -i -w $$ &
 
 # === 設定 ===
 FASTSURFER_IMAGE="deepmi/fastsurfer:cpu-latest"
