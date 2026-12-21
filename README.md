@@ -1,0 +1,144 @@
+# Brain 3D-Printable STL Auto Pipeline
+
+頭部単純MRI（3D T1WI）の **DICOMフォルダ** または **NIfTIファイル** を `input/` に入れるだけで、**FastSurfer による脳解析から 3Dプリント用STLデータの書き出しまでを全自動実行**するDockerパイプラインです。
+
+3D Slicer などのGUIソフトを手動操作する必要はありません。Mac / Windows のどちらでも同じ品質のSTLを出力できます。
+
+## 生成されるSTLデータの特徴
+
+1症例ごとに、座標系（LPS）が完全に一致した以下のSTLファイルが出力されます。そのまま3Dプリンター用スライサーソフトへまとめてドロップするだけでズレなく組み上がります。
+
+* **`lh_pial.stl` / `rh_pial.stl`**：左右大脳半球（脳溝が鮮明な pial サーフェス）
+* **`AutoBrain_ALL_Combined.stl`**：左右小脳（白質＋灰白質）＋脳幹＋左右海馬・扁桃体の統合モデル
+  * 小脳・脳幹はバイナリマスクではなく **T1WIの連続的な濃淡値から直接等値面抽出（0.5 mmアップサンプリング）** するため、橋・延髄・小脳の立体感が鮮明に出ます。
+  * **CerebNet** の小葉境界を用いた主要小脳裂の自動強調と、辺縁の硬膜・静脈洞ノイズの自動クリーニングを組み込んでいます。
+  * 海馬・扁桃体は3Dプリント時の脱落を防ぐため、大脳内側壁にわずかに密着する微膨張（初期値 `0.3 mm`）を行っています。
+* **`parts/` フォルダ**：小脳＋脳幹のみ、左・右海馬扁桃体のみの個別STL（マルチカラー印刷や個別編集用）
+
+---
+
+## 動作環境・事前準備（初回のみ）
+
+必要なものは **Docker Desktop** と **FreeSurfer無料ライセンス** の2つだけです。
+
+### 1. 本ツールのダウンロード
+
+#### 方法A：`git clone` で取得する（Macの方は推奨・権限設定不要）
+ターミナル（Windowsはコマンドプロンプト）で保存先フォルダへ移動し、以下を実行します。Macでも実行権限が自動で付与され、セキュリティ警告も出ません。
+```bash
+git clone <https://github.com/ragsight/brain3d-stl-pipeline.git>
+```
+
+#### 方法B：ブラウザからZIPでダウンロードする
+GitHubページ右上の **`<> Code` → `Download ZIP`** をクリックし、ダウンロードしたZIPファイルを解凍してください。
+
+> **【Macで方法B（ZIP）を選んだ方のみ・初回だけ実施】**
+> ブラウザからZIPでダウンロードしたファイルは、macOSのセキュリティ仕様により実行ブロックがかかります。以下の手順で初回のみロックを解除してください。
+> 1. **ターミナル**を開き、`cd `（`cd` の後に半角スペース1つ）と入力する。
+> 2. 解凍したフォルダをそのままターミナル画面へドラッグ＆ドロップし、`Enter` を押す。
+> 3. 下の1行をコピー＆ペーストして `Enter` を押す（実行権限の付与と警告解除を一括で行います）。
+>    ```bash
+>    chmod +x run_mac.command && xattr -d com.apple.quarantine run_mac.command 2>/dev/null || true
+>    ```
+
+### 2. Docker Desktop のインストールとメモリ設定
+1. [Docker Desktop](https://www.docker.com/products/docker-desktop/) をインストールして起動します。
+2. Docker Desktop の **Settings → Resources** で、割り当てメモリを **最低 8 GB（推奨 10〜12 GB 以上）** に設定して **Apply & Restart** します。
+   * ※Windows（WSL2）環境でメモリ上限が足りない場合は、`C:\Users\<ユーザー名>\.wslconfig` に以下を記載して再起動してください。
+     ```ini
+     [wsl2]
+     memory=12GB
+     ```
+
+### 3. FreeSurfer 無料ライセンス（`license.txt`）の取得
+1. [FreeSurfer 登録ページ](https://surfer.nmr.mgh.harvard.edu/registration.html) から無料登録すると、メールで `license.txt` が届きます。
+2. 届いた **`license.txt`** を、このフォルダの直下（`run_mac.command` や `run_win.bat` と同じ階層）に配置してください。
+
+---
+
+## データの入れ方（DICOM / NIfTI 両対応）
+
+`input/` フォルダの中にデータを入れます。**DICOM と NIfTI を混在させて複数症例をまとめて入れることも可能**です。
+
+```text
+input/
+├── case01/                ← 【DICOMの場合】症例ごとにサブフォルダを作り、中に3D T1WIのDICOMを入れる
+│   ├── IM_0001.dcm
+│   ├── IM_0002.dcm
+│   └── ...
+├── case02/                ← 複数症例を並べて一括処理可能（サブフォルダ内が階層構造でもOK）
+│   └── ...
+├── case03.nii.gz          ← 【NIfTIの場合】そのまま input/ 直下に置く
+└── case04.nii
+```
+
+### ⚠️ DICOMを入れる際の重要なルール
+1. **必ず「症例ごとのサブフォルダ」に入れてください**
+   * ⭕ 良い例：`input/case01/IM_0001.dcm ...`（フォルダ名 `case01` がそのまま出力名になります）
+   * ❌ 悪い例：`input/IM_0001.dcm ...`（`input/` 直下に `.dcm` を裸で置くと処理されません）
+2. **1フォルダにつき「3D T1WI の1シリーズのみ」を入れてください**
+   * MPRAGE / TFE / FSPGR / BRAVO などの **等方性に近い3D T1WI（スライス厚 0.8〜1.2 mm 推奨）** のみを入れてください。
+   * 同じフォルダに T2WI・FLAIR・DWI などの別シリーズが混在している場合、誤解析を防ぐため自動停止します。
+   * DICOMファイル拡張子が `.dcm` でない場合（拡張子なしのPACS出力ファイル等）でもそのまま変換できます。
+3. **フォルダ名・ファイル名は半角英数字と `_` のみにしてください**
+   * 日本語やスペースを含めるとエラーの原因になります（例：`case_01`, `brain_2026`）。
+
+---
+
+## 実行手順
+
+1. **Docker Desktop** が起動していることを確認します。
+2. ランチャーをダブルクリックして実行します。
+   * **Mac**：`run_mac.command` をダブルクリック
+   * **Windows**：`run_win.bat` をダブルクリック
+     * ※NVIDIA GPU 搭載のWindows PCで高速化したい場合は、`run_win.bat` をメモ帳で開き `set "USE_GPU=1"` に書き換えて保存してから実行してください。
+3. 初回のみ Docker イメージのダウンロード・ビルド（数分）が自動で走ります。
+4. 完了後、**`output/<症例名>/`** に以下のファイルが生成されます。
+   * `lh_pial.stl`
+   * `rh_pial.stl`
+   * `AutoBrain_ALL_Combined.stl`
+   * `parts/`（部位別STL）
+
+### 所要時間の目安（1症例あたり）
+* **CPU環境（MacBook / 一般的なPC）**：FastSurfer 約40〜90分 ＋ STL生成 約30秒
+* **NVIDIA GPU環境（Windows + `USE_GPU=1`）**：FastSurfer 約20〜30分 ＋ STL生成 約30秒
+* ※複数症例を `input/` に入れておけば夜間などにまとめて連続処理できます。
+
+---
+
+## 仕上がりの微調整・再生成（数十秒で再実行）
+
+一度 FastSurfer の解析が終わった症例（`fastsurfer_out/<症例名>/` が存在するもの）は、再実行時に **FastSurfer を自動でスキップし、STL生成だけ数十秒でやり直します。**
+
+溝の深さやノイズ除去の強さを変えたい場合は、以下の手順で調整してください。
+
+1. `generate_stls.py` 冒頭のパラメータを書き換えて保存します。
+   * 硬膜・静脈洞のゴミがわずかに残る：`PREFER_BRAINMASK = True` にする、または `CLEAN_OPEN_MM` を `1.0` に上げる
+   * 小脳の主要裂をもっとはっきり彫りたい：`GROOVE_STRENGTH` を `0.85〜0.92` に上げる
+   * 大脳の表面をもっと滑らかにしたい：`PIAL_TAUBIN_ITERATIONS` を `10` に上げる
+   * STLのファイルサイズを軽くしたい：`DECIMATE_REDUCTION` を `0.3〜0.5` にする
+2. ターミナル（Windowsはコマンドプロンプト）でこのフォルダを開き、コンテナを更新します（キャッシュが効くため数秒で終わります）。
+   ```bash
+   docker build --platform linux/amd64 -t brain-stl-builder:latest .
+   ```
+3. 再度 `run_mac.command` / `run_win.bat` を実行すると、調整済みのSTLが即座に出力されます。
+
+---
+
+## トラブルシューティング
+
+| 症状・エラー | 原因と対処法 |
+|---|---|
+| 【Mac】`アクセス権がありません` または `開発元が未確認のため開けません` と出る | 上記「方法B」の解除コマンド（`chmod +x run_mac.command && xattr -d com.apple.quarantine run_mac.command`）を1回実行してください。それでも開けない場合は、ターミナルでこのフォルダへ移動し **`bash run_mac.command`** と打つと権限や警告に関係なく確実に起動します。 |
+| `フォルダ内に複数のMRIシリーズが混在しています` | DICOMフォルダ内にT1WI以外のシリーズ（T2WI/FLAIR等）が入っています。3D T1WIの1シリーズのみ残して再実行してください。 |
+| FastSurferの途中で `Killed` / メモリ不足エラーになる | Docker Desktop のメモリ割り当て不足です。割り当てを 10〜12 GB 以上に増やし、必要ならランチャー内の `THREADS=2` に下げてください。 |
+| `input/` に置いたファイルが認識されない | DICOMファイルをサブフォルダに入れず直置きしていないか、ファイル名に全角文字・スペースが入っていないか確認してください。 |
+| 過去に解析済みのFastSurfer出力からSTLだけ作りたい | `fastsurfer_out/<症例名>/` に解析済みフォルダを置き、`input/` に同名の空ファイル（`<症例名>.nii.gz`）を置いてランチャーを実行してください。 |
+
+---
+
+## 注意事項・免責
+
+* 本ツールは教育・可視化・3D造形支援を目的としており、医療機器・診断用途ではありません。
+* 患者のDICOM/NIfTIデータおよび `license.txt` は `.gitignore` で除外設定していますが、リポジトリへコミット・公開する際は個人情報（PHI）が含まれないよう十分ご注意ください。
+* 本パイプラインは [FastSurfer](https://github.com/Deep-MI/FastSurfer)（Apache 2.0）および [dcm2niix](https://github.com/rordenlab/dcm2niix)（BSD）を利用しています。研究・発表等で利用する場合は各ツールのライセンスおよび引用規約に従ってください。

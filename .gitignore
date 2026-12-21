@@ -1,0 +1,15 @@
+# FreeSurferライセンス（各自取得・公開禁止）
+license.txt
+
+# 医療画像・解析中間データ・出力STL（個人情報保護のため全除外）
+input/*
+!input/.gitkeep
+work_nifti/
+fastsurfer_out/
+output/
+
+# OS固有ファイル
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
