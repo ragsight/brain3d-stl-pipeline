@@ -26,7 +26,7 @@
 #### 方法A：`git clone` で取得する（Macの方は推奨・権限設定不要）
 ターミナル（Windowsはコマンドプロンプト）で保存先フォルダへ移動し、以下を実行します。Macでも実行権限が自動で付与され、セキュリティ警告も出ません。
 ```bash
-git clone https://github.com/ragsight/brain3d-stl-pipeline.git
+git clone [https://github.com/ragsight/brain3d-stl-pipeline.git](https://github.com/ragsight/brain3d-stl-pipeline.git)
 ```
 
 #### 方法B：ブラウザからZIPでダウンロードする
@@ -49,6 +49,7 @@ GitHubページ右上の **`<> Code` → `Download ZIP`** をクリックし、�
      [wsl2]
      memory=12GB
      ```
+   * ※Apple Silicon Mac（M1〜M5）は Docker Desktop の **Settings → General → `Use Rosetta for x86_64/amd64 emulation on Apple Silicon`** を ON にしてください（OFF のままだと大幅に遅くなります）。
 
 ### 3. FreeSurfer 無料ライセンス（`license.txt`）の取得
 1. [FreeSurfer 登録ページ](https://surfer.nmr.mgh.harvard.edu/registration.html) から無料登録すると、メールで `license.txt` が届きます。
@@ -117,11 +118,7 @@ input/
    * 小脳の主要裂をもっとはっきり彫りたい：`GROOVE_STRENGTH` を `0.85〜0.92` に上げる
    * 大脳の表面をもっと滑らかにしたい：`PIAL_TAUBIN_ITERATIONS` を `10` に上げる
    * STLのファイルサイズを軽くしたい：`DECIMATE_REDUCTION` を `0.3〜0.5` にする
-2. ターミナル（Windowsはコマンドプロンプト）でこのフォルダを開き、コンテナを更新します（キャッシュが効くため数秒で終わります）。
-   ```bash
-   docker build --platform linux/amd64 -t brain-stl-builder:latest .
-   ```
-3. 再度 `run_mac.command` / `run_win.bat` を実行すると、調整済みのSTLが即座に出力されます。
+2. 再度 `run_mac.command` / `run_win.bat` を実行します（変更を検知してコンテナが数秒で自動更新され、調整済みのSTLが即座に出力されます）。
 
 ---
 
@@ -130,10 +127,10 @@ input/
 | 症状・エラー | 原因と対処法 |
 |---|---|
 | 【Mac】`アクセス権がありません` または `開発元が未確認のため開けません` と出る | 上記「方法B」の解除コマンド（`chmod +x run_mac.command && xattr -d com.apple.quarantine run_mac.command`）を1回実行してください。それでも開けない場合は、ターミナルでこのフォルダへ移動し **`bash run_mac.command`** と打つと権限や警告に関係なく確実に起動します。 |
-| `フォルダ内に複数のMRIシリーズが混在しています` | DICOMフォルダ内にT1WI以外のシリーズ（T2WI/FLAIR等）が入っています。3D T1WIの1シリーズのみ残して再実行してください。 |
+| `フォルダ内に複数の3Dシリーズ/再構成画像が混在しています` | DICOMフォルダ内にT1WI以外のシリーズ（T2WI/FLAIR等）や別の再構成画像が入っています。3D T1WIの1シリーズのみ残して再実行してください。 |
 | FastSurferの途中で `Killed` / メモリ不足エラーになる | Docker Desktop のメモリ割り当て不足です。割り当てを 10〜12 GB 以上に増やし、必要ならランチャー内の `THREADS=2` に下げてください。 |
 | `input/` に置いたファイルが認識されない | DICOMファイルをサブフォルダに入れず直置きしていないか、ファイル名に全角文字・スペースが入っていないか確認してください。 |
-| 過去に解析済みのFastSurfer出力からSTLだけ作りたい | `fastsurfer_out/<症例名>/` に解析済みフォルダを置き、`input/` に同名の空ファイル（`<症例名>.nii.gz`）を置いてランチャーを実行してください。 |
+| 過去に解析済みのFastSurfer出力からSTLだけ作りたい | `fastsurfer_out/<症例名>/` に解析済みフォルダをそのまま置いてランチャーを実行してください（`input/` へのファイル配置は不要です）。 |
 
 ---
 

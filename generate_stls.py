@@ -246,7 +246,7 @@ def convert_pial_to_lps_poly(pial_path, ref_nib):
         taubin_iter=PIAL_TAUBIN_ITERATIONS,
         pass_band=TAUBIN_PASSBAND,
         decimate=DECIMATE_REDUCTION,
-        fill_holes=True,
+        fill_holes=False,
     )
 
 
@@ -276,7 +276,10 @@ def process_subject(subject_dir, output_dir):
         "mri/aparc+aseg.mgz",
         "mri/aseg.mgz",
     ])
-    cereb_path = pick_existing(subject_dir, ["mri/cerebellum.CerebNet.nii.gz"])
+    cereb_path = pick_existing(subject_dir, [
+        "mri/cerebellum.CerebNet.nii.gz",
+        "mri/cerebellum.CerebNet.mgz",
+    ])
     lh_pial_path = pick_existing(subject_dir, ["surf/lh.pial", "surf/lh.pial.T1"])
     rh_pial_path = pick_existing(subject_dir, ["surf/rh.pial", "surf/rh.pial.T1"])
 
@@ -409,6 +412,7 @@ def process_subject(subject_dir, output_dir):
             groove_field = sitk.GetArrayFromImage(sitk.SmoothingRecursiveGaussian(groove_img, float(GROOVE_SIGMA_MM)))
             groove_field = np.clip(groove_field / max(float(groove_field.max()), 1e-6), 0.0, 1.0)
             t1_cb_bs_arr = t1_cb_bs_arr * (1.0 - float(GROOVE_STRENGTH) * groove_field)
+            print("  -> CerebNet溝彫りを適用しました。")
 
     cb_bs_out_img = sitk.GetImageFromArray(t1_cb_bs_arr.astype(np.float32))
     cb_bs_out_img.CopyInformation(t1_hi)

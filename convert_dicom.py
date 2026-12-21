@@ -6,13 +6,29 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import nibabel as nib
+
+
+def get_shape_str(path):
+    try:
+        hdr = nib.load(path).header
+        return f"shape={hdr.get_data_shape()}, zoom={tuple(round(float(z), 2) for z in hdr.get_zooms()[:3])}"
+    except Exception:
+        return "shape=unknown"
+
+
+def is_3d_volume(path, min_slices=32):
+    try:
+        shape = nib.load(path).header.get_data_shape()
+        return len(shape) >= 3 and min(shape[:3]) >= min_slices
+    except Exception:
+        return True
 
 
 def convert_dicom_folder(dicom_dir, output_nifti):
     os.makedirs(os.path.dirname(os.path.abspath(output_nifti)), exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        # -z y: .nii.gz出力 / -b n: JSON不要 / -x n: 自動クロップ無効 / -i y: スカウト・派生画像を無視
         cmd = [
             "dcm2niix",
             "-z", "y",
@@ -37,7 +53,14 @@ def convert_dicom_folder(dicom_dir, output_nifti):
                 "フォルダ内に有効な3D T1WIのDICOMファイルが入っているか確認してください。"
             )
 
-        # スライス間隔不均一時に生成される _Eq_1 ペアを自動整理
+        # 複数生成時はまず2Dスカウト等（最小軸<32）を除外
+        if len(niftis) > 1:
+            vols_3d = [p for p in niftis if is_3d_volume(p, min_slices=32)]
+            if len(vols_3d) >= 1 and len(vols_3d) < len(niftis):
+                print(f"  [DICOM変換] スカウト/2D画像 {len(niftis) - len(vols_3d)} 件を除外しました。")
+                niftis = vols_3d
+
+        # スライス間隔不均一時に生成される _Eq_ ペアを自動整理
         if len(niftis) > 1:
             eq_files = [p for p in niftis if "_Eq_" in os.path.basename(p)]
             non_eq = [p for p in niftis if "_Eq_" not in os.path.basename(p)]
@@ -45,17 +68,17 @@ def convert_dicom_folder(dicom_dir, output_nifti):
                 print(f"  [DICOM変換] 等間隔補正版を自動選択しました: {os.path.basename(eq_files[0])}")
                 selected = eq_files[0]
             else:
-                names = "\n    - ".join(os.path.basename(p) for p in niftis)
+                details = "\n    - ".join(f"{os.path.basename(p)} ({get_shape_str(p)})" for p in niftis)
                 raise RuntimeError(
-                    f"フォルダ内に複数のMRIシリーズが混在しています ({dicom_dir}):\n"
-                    f"    - {names}\n"
+                    f"フォルダ内に複数の3Dシリーズ/再構成画像が混在しています ({dicom_dir}):\n"
+                    f"    - {details}\n"
                     "誤解析を防ぐため停止しました。1フォルダにつき『3D T1WI の1シリーズのみ』を入れて再実行してください。"
                 )
         else:
             selected = niftis[0]
 
         shutil.move(selected, output_nifti)
-        print(f"  [DICOM変換] 完了 -> {os.path.basename(output_nifti)}")
+        print(f"  [DICOM変換] 完了 -> {os.path.basename(output_nifti)} ({get_shape_str(output_nifti)})")
 
 
 def main():

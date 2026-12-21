@@ -38,15 +38,12 @@ if not exist "license.txt" (
   exit /b 1
 )
 
-docker image inspect "%STL_IMAGE%" >nul 2>&1
+echo === Checking/updating DICOM + STL container image ===
+docker build --platform linux/amd64 -t "%STL_IMAGE%" .
 if errorlevel 1 (
-  echo === First-time setup: Building DICOM + STL container image ===
-  docker build --platform linux/amd64 -t "%STL_IMAGE%" .
-  if errorlevel 1 (
-    echo [ERROR] Failed to build container.
-    pause
-    exit /b 1
-  )
+  echo [ERROR] Failed to build container.
+  pause
+  exit /b 1
 )
 
 if exist "input\*.dcm" (
@@ -56,6 +53,7 @@ if exist "input\*.dcm" (
 )
 
 set /a TOTAL=0
+set "PROCESSED_SIDS=|"
 
 REM 1) NIfTI files (.nii.gz / .nii)
 for %%F in ("input\*.nii.gz" "input\*.nii") do (
@@ -63,16 +61,21 @@ for %%F in ("input\*.nii.gz" "input\*.nii") do (
   set "SID=%%~nxF"
   set "SID=!SID:.nii.gz=!"
   set "SID=!SID:.nii=!"
-  set /a TOTAL+=1
+  call :IS_PROCESSED "!SID!"
+  if "!ALREADY_DONE!"=="1" (
+    echo [WARNING] Duplicate case ID "!SID!" ^(!FNAME!^) skipped.
+  ) else (
+    set /a TOTAL+=1
 
-  echo.
-  echo ============================================================
-  echo  [NIfTI] Processing case: !SID! ^(!FNAME!^)
-  echo ============================================================
-  call :RUN_CASE "!SID!" "%CD%\input" "!FNAME!"
-  if errorlevel 1 (
-    pause
-    exit /b 1
+    echo.
+    echo ============================================================
+    echo  [NIfTI] Processing case: !SID! ^(!FNAME!^)
+    echo ============================================================
+    call :RUN_CASE "!SID!" "%CD%\input" "!FNAME!"
+    if errorlevel 1 (
+      pause
+      exit /b 1
+    )
   )
 )
 
@@ -80,37 +83,61 @@ REM 2) DICOM folders (input\<case_name>\)
 for /d %%D in ("input\*") do (
   set "SID=%%~nxD"
   if not "!SID:~0,1!"=="." (
-    set /a TOTAL+=1
+    call :IS_PROCESSED "!SID!"
+    if "!ALREADY_DONE!"=="1" (
+      echo [WARNING] Duplicate case ID "!SID!" ^(input\!SID!\^) skipped because NIfTI was already processed.
+    ) else (
+      set /a TOTAL+=1
 
-    echo.
-    echo ============================================================
-    echo  [DICOM] Processing case: !SID! ^(input\!SID!\^)
-    echo ============================================================
+      echo.
+      echo ============================================================
+      echo  [DICOM] Processing case: !SID! ^(input\!SID!\^)
+      echo ============================================================
 
-    set "NEED_CONV=1"
-    if exist "fastsurfer_out\!SID!\surf\lh.pial" set "NEED_CONV=0"
-    if exist "fastsurfer_out\!SID!\surf\lh.pial.T1" set "NEED_CONV=0"
-    if exist "work_nifti\!SID!.nii.gz" set "NEED_CONV=0"
+      call :IS_FS_COMPLETE "!SID!"
+      if "!FS_OK!"=="0" if not exist "work_nifti\!SID!.nii.gz" (
+        docker run --rm --platform linux/amd64 ^
+          -v "%CD%\input:/in_dicom:ro" ^
+          -v "%CD%\work_nifti:/work_nifti" ^
+          "%STL_IMAGE%" ^
+          /app/convert_dicom.py ^
+          --dicom_dir "/in_dicom/!SID!" ^
+          --output_nifti "/work_nifti/!SID!.nii.gz"
+        if errorlevel 1 (
+          echo [ERROR] DICOM conversion failed on !SID!.
+          pause
+          exit /b 1
+        )
+      )
 
-    if "!NEED_CONV!"=="1" (
-      docker run --rm --platform linux/amd64 ^
-        -v "%CD%\input:/in_dicom:ro" ^
-        -v "%CD%\work_nifti:/work_nifti" ^
-        "%STL_IMAGE%" ^
-        /app/convert_dicom.py ^
-        --dicom_dir "/in_dicom/!SID!" ^
-        --output_nifti "/work_nifti/!SID!.nii.gz"
+      call :RUN_CASE "!SID!" "%CD%\work_nifti" "!SID!.nii.gz"
       if errorlevel 1 (
-        echo [ERROR] DICOM conversion failed on !SID!.
         pause
         exit /b 1
       )
     )
+  )
+)
 
-    call :RUN_CASE "!SID!" "%CD%\work_nifti" "!SID!.nii.gz"
-    if errorlevel 1 (
-      pause
-      exit /b 1
+REM 3) Existing completed FastSurfer folders directly in fastsurfer_out\
+for /d %%D in ("fastsurfer_out\*") do (
+  set "SID=%%~nxD"
+  if not "!SID:~0,1!"=="." (
+    call :IS_PROCESSED "!SID!"
+    if "!ALREADY_DONE!"=="0" (
+      call :IS_FS_COMPLETE "!SID!"
+      if "!FS_OK!"=="1" (
+        set /a TOTAL+=1
+        echo.
+        echo ============================================================
+        echo  [FastSurfer Done] STL only: !SID! ^(fastsurfer_out\!SID!\^)
+        echo ============================================================
+        call :RUN_STL_ONLY "!SID!"
+        if errorlevel 1 (
+          pause
+          exit /b 1
+        )
+      )
     )
   )
 )
@@ -124,19 +151,65 @@ if "%TOTAL%"=="0" (
 pause
 exit /b 0
 
+:IS_PROCESSED
+set "ALREADY_DONE=0"
+set "TEST_STR=!PROCESSED_SIDS:|%~1|=!"
+if /I not "!TEST_STR!"=="!PROCESSED_SIDS!" set "ALREADY_DONE=1"
+exit /b 0
+
+:IS_FS_COMPLETE
+set "CHK_DIR=fastsurfer_out\%~1"
+set "FS_OK=0"
+if exist "%CHK_DIR%\.fastsurfer_running" exit /b 0
+set "HAS_LH=0"
+set "HAS_RH=0"
+set "HAS_T1=0"
+for %%A in ("%CHK_DIR%\surf\lh.pial" "%CHK_DIR%\surf\lh.pial.T1") do if exist "%%~A" call :CHECK_NONEMPTY "%%~A" HAS_LH
+for %%A in ("%CHK_DIR%\surf\rh.pial" "%CHK_DIR%\surf\rh.pial.T1") do if exist "%%~A" call :CHECK_NONEMPTY "%%~A" HAS_RH
+for %%A in ("%CHK_DIR%\mri\T1.mgz" "%CHK_DIR%\mri\orig_nu.mgz") do if exist "%%~A" call :CHECK_NONEMPTY "%%~A" HAS_T1
+if "!HAS_LH!"=="1" if "!HAS_RH!"=="1" if "!HAS_T1!"=="1" (
+  if exist "%CHK_DIR%\mri\aparc.DKTatlas+aseg.deep.mgz" call :CHECK_NONEMPTY "%CHK_DIR%\mri\aparc.DKTatlas+aseg.deep.mgz" FS_OK
+)
+exit /b 0
+
+:CHECK_NONEMPTY
+if "%~z1"=="" exit /b 0
+if %~z1 GTR 0 set "%~2=1"
+exit /b 0
+
+:RUN_STL_ONLY
+set "S_SID=%~1"
+echo -^> Generating STL files ^(%S_SID%^)...
+docker run --rm --platform linux/amd64 ^
+  -v "%CD%\fastsurfer_out:/fs_out:ro" ^
+  -v "%CD%\output:/stl_out" ^
+  "%STL_IMAGE%" ^
+  /app/generate_stls.py ^
+  --subject_dir "/fs_out/%S_SID%" ^
+  --output_dir "/stl_out/%S_SID%"
+if errorlevel 1 (
+  echo [ERROR] STL generation failed on %S_SID%.
+  exit /b 1
+)
+exit /b 0
+
 :RUN_CASE
 set "C_SID=%~1"
 set "C_DIR=%~2"
 set "C_FILE=%~3"
 
-set "HAS_PIAL=0"
-if exist "fastsurfer_out\%C_SID%\surf\lh.pial" set "HAS_PIAL=1"
-if exist "fastsurfer_out\%C_SID%\surf\lh.pial.T1" set "HAS_PIAL=1"
-
-if "!HAS_PIAL!"=="1" if exist "fastsurfer_out\%C_SID%\mri\aparc.DKTatlas+aseg.deep.mgz" (
-  echo -^> FastSurfer output found. Skipping to STL generation.
+call :IS_FS_COMPLETE "%C_SID%"
+if "!FS_OK!"=="1" (
+  echo -^> FastSurfer completed output found. Skipping to STL generation.
 ) else (
+  if exist "fastsurfer_out\%C_SID%\.fastsurfer_running" (
+    echo -^> Incomplete previous run detected. Cleaning folder before retry...
+    rmdir /s /q "fastsurfer_out\%C_SID%"
+  )
   echo -^> Running FastSurfer...
+  if not exist "fastsurfer_out\%C_SID%" mkdir "fastsurfer_out\%C_SID%"
+  del /f /q "fastsurfer_out\%C_SID%\scripts\IsRunning*" >nul 2>&1
+  type nul > "fastsurfer_out\%C_SID%\.fastsurfer_running"
   docker run --rm --platform linux/amd64 %GPU_FLAG% ^
     -v "%C_DIR%:/data:ro" ^
     -v "%CD%\fastsurfer_out:/output" ^
@@ -155,18 +228,10 @@ if "!HAS_PIAL!"=="1" if exist "fastsurfer_out\%C_SID%\mri\aparc.DKTatlas+aseg.de
     echo [ERROR] FastSurfer failed on %C_SID%.
     exit /b 1
   )
+  del /f /q "fastsurfer_out\%C_SID%\.fastsurfer_running" >nul 2>&1
 )
 
-echo -^> Generating STL files...
-docker run --rm --platform linux/amd64 ^
-  -v "%CD%\fastsurfer_out:/fs_out:ro" ^
-  -v "%CD%\output:/stl_out" ^
-  "%STL_IMAGE%" ^
-  /app/generate_stls.py ^
-  --subject_dir "/fs_out/%C_SID%" ^
-  --output_dir "/stl_out/%C_SID%"
-if errorlevel 1 (
-  echo [ERROR] STL generation failed on %C_SID%.
-  exit /b 1
-)
+call :RUN_STL_ONLY "%C_SID%"
+if errorlevel 1 exit /b 1
+set "PROCESSED_SIDS=!PROCESSED_SIDS!%C_SID%|"
 exit /b 0
