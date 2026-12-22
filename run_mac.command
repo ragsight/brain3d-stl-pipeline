@@ -22,7 +22,8 @@ fi
 # 実在確認済みタグへ固定
 FASTSURFER_IMAGE="${FASTSURFER_IMAGE:-deepmi/fastsurfer:cpu-v2.6.1}"
 STL_IMAGE="brain-stl-builder:latest"
-THREADS=4   # RAM 16GB環境で安全。32GB以上なら 6〜8 に増やせます
+VOX_SIZE="1.0"  # 0.7812mm等の端数解像度で起きるFastSurfer v2.6.1のconform不整合を回避
+THREADS=4       # RAM 16GB環境で安全。32GB以上なら 6〜8 に増やせます
 # ============
 
 mkdir -p input work_nifti fastsurfer_out output
@@ -110,6 +111,7 @@ run_case() {
       --t1 "/data/$nifti_name" \
       --sid "$sid" \
       --sd /output \
+      --vox_size "$VOX_SIZE" \
       --device cpu \
       --threads "$THREADS" \
       --no_surfreg \

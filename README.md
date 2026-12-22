@@ -19,13 +19,13 @@
 * **`parts/` フォルダ**：小脳＋脳幹、左・右海馬扁桃体、脳梁（`AutoBrain_CorpusCallosum.stl`）の個別STL（マルチカラー印刷や個別編集用）
 
 ### 2. 断面観察・マルチカラー2色断面用STL（`cut_models/` フォルダ）
-スライサーの「カット」機能で好きな角度に切断するだけで、**拡大した側脳室下角の空洞・小脳萎縮・皮質形成異常（皮質肥厚・多小脳回・異所性灰白質など）**を断面で観察できる内部構造付きSTLです。
+スライサーの「カット」機能で好きな角度に切断するだけで、**拡大した側脳室下角の空洞・小脳萎縮・皮質形成異常（皮質肥厚・多小脳回・異所性灰白質など）**を断面で観察できる内部構造付きSTLです。トポロジー完全保持の多段軽量化（許容誤差 `0.20 mm` 以内）と非収縮平滑化により、軽快なスライサー操作と滑らかな表面を両立しています。
 * **`CutReady_GrayMatter.stl`** ＋ **`CutReady_WhiteMatter.stl`**（マルチカラー2色断面用）：灰白質（皮質・深部灰白質）と白質（大脳白質・小脳活樹・脳幹・脳梁）の2パーツ分離モデル（脳室くり抜き済み・T1連続信号併用）
 * **`CutReady_WholeBrain_HollowVentricles.stl`**（単色断面用）：脳室（側脳室・側脳室下角・第3/第4脳室）を空洞化した全脳統合モデル
 
 ### 3. プレゼン・SNS・記事共有用メディア（ライトグレー自動レンダリング）
 * **`brain_spin.mp4`**（PowerPoint・LINE用）：ライトグレー・白背景・脳溝陰影強調（SSAO）付きの360度水平回転動画（720×720 / 24 fps / 5秒ループ / H.264）
-* **`brain_spin_note.gif`**（note記事用）：noteの仕様に合わせて2パス最適化された軽量ループGIF（640×640 / 16 fps / 約1.5〜3.5 MB）
+* **`brain_spin_note.gif`**（note記事用）：noteの仕様に合わせて2パス最適化された軽量ループGIF（480×480 / 12 fps / 48色 / 3.0 MB以下へ自動最適化）
 * **`WholeBrain_light.glb`**（PowerPoint 3D埋め込み用）：約14万ポリゴンに軽量化したライトグレー質感付き glTF 2.0 バイナリ（Y-up・原点中央揃え済み）
 
 ---
@@ -106,7 +106,7 @@ input/
 2. ランチャーをダブルクリックして実行します。
    * **Mac**：`run_mac.command` をダブルクリック
    * **Windows**：`run_win.bat` をダブルクリック
-     * ※NVIDIA GPU 搭載のWindows PCで高速化したい場合は、`run_win.bat` をメモ帳で開き `set "USE_GPU=1"` に書き換えて保存してから実行してください。
+     * ※NVIDIA GPU 搭載のWindows PC（VRAM 4 GB以上推奨）で高速化したい場合は、`run_win.bat` をメモ帳で開き `set "USE_GPU=1"` に書き換えて保存してから実行してください（標準の `cu126-v2.6.1` は RTX 40系まで対応。RTX 50系の場合は `FASTSURFER_IMAGE_GPU` を `deepmi/fastsurfer:cu132-v2.6.1` へ変更してください）。
 3. 初回のみ Docker イメージのダウンロード・ビルド（数分）が自動で走ります。
 4. 完了後、**`output/<症例名>/`** に以下がすべて生成されます。
    * `WholeBrain_Combined.stl`（全脳統合STL・脳幹と脳梁の2点接合済み）
@@ -165,12 +165,12 @@ input/
 
 1. `generate_stls.py` 冒頭のパラメータを書き換えて保存します。
    * **断面モデルの灰白質／白質バランス調整**：大脳皮質を厚めにするなら `CUT_GM_WM_RATIO` を `0.56〜0.60` に上げる、小脳活樹（白質）を強調するなら `CUT_CB_GM_WM_RATIO` を `0.42〜0.46` に下げる
-   * **断面モデルのメモリ節約**：RAM 8GB環境などで重い場合は `CUT_MODEL_SPACING = 0.6` にする（不要なら `EXPORT_CUT_MODELS = False`）
+   * **断面モデルの滑らかさ・容量調整**：さらに滑らかにするなら `CUT_TAUBIN_ITERATIONS` を `28〜30`／`CUT_TAUBIN_PASSBAND` を `0.06` に調整。より軽くしたい場合は `CUT_MODEL_SPACING = 0.7` や `CUT_DECIMATE_REDUCTION = 0.80`（さらに高精細にするなら `0.5`、不要なら `EXPORT_CUT_MODELS = False`）
    * **脳幹〜大脳接合・脳梁ロックの切替**：`JOIN_VENTRAL_DC = False` / `ADD_CORPUS_CALLOSUM_JOINT = False`
    * **硬膜・静脈洞のゴミ除去強化**：`PREFER_BRAINMASK = True` にする、または `CLEAN_OPEN_MM` を `1.0` に上げる
    * **小脳の主要裂を強調**：`GROOVE_STRENGTH` を `0.85〜0.92` に上げる
-   * **大脳表面の平滑化**：`PIAL_TAUBIN_ITERATIONS` を `10` に上げる
-   * **回転速度・角度・色**：1周の秒数 ＝ `VIDEO_FRAMES ÷ VIDEO_FPS`（ゆっくり8秒/周なら `VIDEO_FRAMES = 192`）、見下ろし角度は `VIDEO_ELEVATION_DEG`、色は `BRAIN_COLOR_SRGB`・`VIDEO_BG_COLOR`
+   * **大脳表面の平滑化**：初期値は `PIAL_TAUBIN_ITERATIONS = 12`。さらに滑らかにするなら `15〜20` に上げる（無加工の原サーフェスにしたい場合は `0`）
+   * **回転速度・角度・色・GIF上限**：1周の秒数 ＝ `VIDEO_FRAMES ÷ VIDEO_FPS`（ゆっくり8秒/周なら `VIDEO_FRAMES = 192`）、見下ろし角度は `VIDEO_ELEVATION_DEG`、色は `BRAIN_COLOR_SRGB`・`VIDEO_BG_COLOR`、note用GIFの上限容量は `GIF_TARGET_MAX_MB`（初期値 `3.0` MB）
    * **STL・断面モデルだけ高速に作り直したい**：`EXPORT_LIGHT_GLB = False` および `RENDER_SPIN_MEDIA = False` にする
 2. 再度 `run_mac.command` / `run_win.bat` を実行します（変更を検知してコンテナが自動更新され、調整済みのデータが出力されます）。
 

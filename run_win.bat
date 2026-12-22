@@ -7,6 +7,7 @@ REM === Settings ===
 REM Pinned to verified FastSurfer v2.6.1 tags
 set "USE_GPU=0"
 set "THREADS=4"
+set "VOX_SIZE=1.0"
 set "FASTSURFER_IMAGE_CPU=deepmi/fastsurfer:cpu-v2.6.1"
 set "FASTSURFER_IMAGE_GPU=deepmi/fastsurfer:cu126-v2.6.1"
 set "STL_IMAGE=brain-stl-builder:latest"
@@ -224,6 +225,7 @@ if "!FS_OK!"=="1" (
     --t1 "/data/%C_FILE%" ^
     --sid "%C_SID%" ^
     --sd /output ^
+    --vox_size %VOX_SIZE% ^
     --device %DEV_FLAG% ^
     --threads %THREADS% ^
     --no_surfreg ^

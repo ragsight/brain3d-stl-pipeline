@@ -5,7 +5,6 @@ import json
 import os
 import struct
 import subprocess
-import sys
 import tempfile
 
 # VTKインポート前にOSMesaオフスクリーン描画を固定（ヘッドレスDockerでのEGLエラー防止）
@@ -23,6 +22,7 @@ from vtkmodules.vtkCommonTransforms import vtkTransform
 from vtkmodules.vtkFiltersCore import (
     vtkFlyingEdges3D,
     vtkCleanPolyData,
+    vtkFeatureEdges,
     vtkPolyDataConnectivityFilter,
     vtkWindowedSincPolyDataFilter,
     vtkTriangleFilter,
@@ -77,23 +77,29 @@ GROOVE_STRENGTH = 0.78
 HIPPO_EXPAND_MM = 0.5         # 縮小プリント時でも大脳から脱落しない密着膨張量 [mm]（厳密形状なら0.0）
 HIPPO_SMOOTH_SIGMA = 0.6
 
-# メッシュ仕上げ（非収縮 Taubin スムージング）
-TAUBIN_ITERATIONS = 15        # 小脳・脳幹用
+# メッシュ仕上げ（非収縮 Windowed Sinc / Taubin スムージング：脳溝を潰さず微細凹凸を除去）
+TAUBIN_ITERATIONS = 20        # 小脳・脳幹用（溝を保ちつつ表面を滑らかに）
 TAUBIN_PASSBAND = 0.1
-PIAL_TAUBIN_ITERATIONS = 5    # 大脳 lh.pial / rh.pial 用の軽いスムージング（0で無加工）
-DECIMATE_REDUCTION = 0.0      # STL自体のポリゴン削減率（0.0=削減なし）
+PIAL_TAUBIN_ITERATIONS = 12   # 大脳 lh.pial / rh.pial 用（0で無加工、10〜15で溝を保ちつつ滑らか）
+DECIMATE_REDUCTION = 0.0      # 通常STLのポリゴン削減率（0.0=削減なし）
 
 # ------------------------------------------------------------------------------
 # 【断面観察・マルチカラー2色断面用STL】cut_models/ へ出力
 # ------------------------------------------------------------------------------
 EXPORT_CUT_MODELS = True          # True: ①脳室くり抜き統合STL ＋ ②灰白質/白質2パーツSTLを出力
-CUT_MODEL_SPACING = 0.5           # 断面モデルの内部解像度 [mm]（0.5推奨。省メモリ優先なら0.6）
+CUT_MODEL_SPACING = 0.6           # 断面モデルの内部解像度 [mm]（0.6推奨: 元MRI 1.0mmに対し約4.6倍密度・軽量）
 CUT_USE_T1_REFINEMENT = True      # True: T1連続信号を併用し、拡大下角や皮質形成異常を原画像忠実に反映
 CUT_GM_WM_RATIO = 0.52            # 大脳GM/WM境界のT1比率（小さいほど白質広め、大きいほど皮質厚め: 0.45〜0.58）
 CUT_CB_GM_WM_RATIO = 0.50         # 小脳活樹（白質）のT1比率（0.45〜0.55推奨）
 CUT_VENTRICLE_EXPAND_MM = 1.5     # 拡大脳室壁をT1信号で追跡・精密化する最大探索範囲 [mm]
-CUT_CORTEX_PROTECT_MM = 0.8       # 脳表に白質が透けて出ないよう保護する最外層厚 [mm]
-CUT_TAUBIN_ITERATIONS = 8         # 断面モデルの軽い非収縮スムージング回数
+CUT_CORTEX_PROTECT_MM = 1.0       # 大脳表層に白質が透けてボコつくのを防ぐ最外層保護厚 [mm]
+CUT_SMOOTH_SIGMA_SCALE = 0.65     # ボクセル階段除去用の連続場ガウシアン係数（0.6mm時に0.39mm・脳溝維持）
+CUT_TAUBIN_ITERATIONS = 22        # 削減前の非収縮スムージング回数（階段ノイズをしっかり除去）
+CUT_TAUBIN_PASSBAND = 0.08        # 削減前のスムージング帯域（低いほど滑らか。0.06〜0.10推奨）
+CUT_POST_SMOOTH_ITERATIONS = 3    # ポリゴン削減後の微小な角張り除去用スムージング回数
+CUT_DECIMATE_REDUCTION = 0.75     # カット用STLの目標削減率（多段トポロジー完全保持）
+CUT_MAX_ERROR_MM = 0.20           # 削減時の許容幾何誤差上限 [mm]（細部形状を保護しつつ平坦部を圧縮）
+CUT_MIN_FACES = 180_000           # 過剰削減を防ぐ下限ポリゴン数（灰白質・統合用。白質は自動で半分）
 
 # ------------------------------------------------------------------------------
 # 【拡張出力】全脳統合STL / パワポ用軽量GLB / 回転MP4・note用GIF
@@ -116,10 +122,11 @@ VIDEO_FRAMES = 120                      # 1周の総フレーム数（24fps × 1
 VIDEO_ELEVATION_DEG = 16.0              # カメラ見下ろし角度 [度]（12〜20度推奨）
 ENABLE_SSAO = True                      # 脳溝の奥を自然に暗くするアンビエントオクルージョン
 
-# note用GIF設定（note上限20MBに対し安全圏の約1.5〜3.5MBで生成）
-GIF_SIZE = 640                          # GIF解像度 [px]
-GIF_FPS = 16                            # GIFフレームレート（5秒 × 16fps = 80フレーム）
-GIF_MAX_COLORS = 128                    # パレット色数（モノトーン系なら128色で十分滑らか）
+# note用GIF設定（note理想サイズ 1.5〜3.0MB を目標に自動最適化）
+GIF_SIZE = 480                          # GIF解像度 [px]（note本文幅620pxに対し480pxで十分鮮明・軽量）
+GIF_FPS = 12                            # GIFフレームレート（24fpsの1/2で等速・60フレーム）
+GIF_MAX_COLORS = 48                     # パレット色数（ライトグレー単色なら48色で滑らかかつ高圧縮）
+GIF_TARGET_MAX_MB = 3.0                 # 目標上限サイズ [MB]（超過時は自動で一段階軽量化。Noneで自動調整無効）
 # ==============================================================================
 
 RAS2LPS = np.diag([-1.0, -1.0, 1.0, 1.0])
@@ -273,7 +280,35 @@ def rasterize_poly_to_mask(poly, ref_sitk_img):
     return (out_arr > 0)
 
 
-def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate=0.0, fill_holes=True):
+def count_mesh_defects(poly):
+    """境界エッジ（穴）と非多様体エッジの合計本数を計測する（完全閉曲面なら0）"""
+    fe = vtkFeatureEdges()
+    fe.SetInputData(poly)
+    fe.BoundaryEdgesOn()
+    fe.NonManifoldEdgesOn()
+    fe.FeatureEdgesOff()
+    fe.ManifoldEdgesOff()
+    fe.Update()
+    return int(fe.GetOutput().GetNumberOfCells())
+
+
+def apply_windowed_sinc(poly, iterations, pass_band):
+    """非収縮 Windowed Sinc（Taubin系）スムージングを適用（有機曲面向けに特徴エッジ固定を解除）"""
+    if iterations <= 0:
+        return poly
+    smoother = vtkWindowedSincPolyDataFilter()
+    smoother.SetInputData(poly)
+    smoother.SetNumberOfIterations(int(iterations))
+    smoother.SetPassBand(float(pass_band))
+    smoother.BoundarySmoothingOff()
+    smoother.FeatureEdgeSmoothingOn()
+    smoother.NonManifoldSmoothingOn()
+    smoother.NormalizeCoordinatesOn()
+    smoother.Update()
+    return smoother.GetOutput()
+
+
+def polish_mesh(poly, keep_largest=True, taubin_iter=20, pass_band=0.1, decimate=0.0, fill_holes=True):
     if poly is None or poly.GetNumberOfCells() == 0:
         raise RuntimeError("生成されたメッシュが空です。")
 
@@ -289,17 +324,7 @@ def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate
         conn.Update()
         poly = conn.GetOutput()
 
-    if taubin_iter > 0:
-        smoother = vtkWindowedSincPolyDataFilter()
-        smoother.SetInputData(poly)
-        smoother.SetNumberOfIterations(int(taubin_iter))
-        smoother.SetPassBand(float(pass_band))
-        smoother.BoundarySmoothingOff()
-        smoother.FeatureEdgeSmoothingOff()
-        smoother.NonManifoldSmoothingOn()
-        smoother.NormalizeCoordinatesOn()
-        smoother.Update()
-        poly = smoother.GetOutput()
+    poly = apply_windowed_sinc(poly, taubin_iter, pass_band)
 
     if fill_holes:
         filler = vtkFillHolesFilter()
@@ -318,10 +343,17 @@ def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate
     if decimate > 0.0:
         dec = vtkDecimatePro()
         dec.SetInputData(poly)
-        dec.SetTargetReduction(float(decimate))
+        dec.SetTargetReduction(min(float(decimate), 0.90))
         dec.PreserveTopologyOn()
+        dec.SplittingOff()
+        dec.BoundaryVertexDeletionOff()
         dec.Update()
-        poly = dec.GetOutput()
+        out = dec.GetOutput()
+        if out is not None and out.GetNumberOfCells() > 0:
+            cleaner2 = vtkCleanPolyData()
+            cleaner2.SetInputData(out)
+            cleaner2.Update()
+            poly = cleaner2.GetOutput()
 
     normals = vtkPolyDataNormals()
     normals.SetInputData(poly)
@@ -334,12 +366,22 @@ def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate
     return normals.GetOutput()
 
 
-def polish_cut_mesh(poly, taubin_iter=8, pass_band=0.1, decimate=0.0):
+def polish_cut_mesh(
+    poly,
+    taubin_iter=CUT_TAUBIN_ITERATIONS,
+    pass_band=CUT_TAUBIN_PASSBAND,
+    decimate=0.0,
+    min_faces=CUT_MIN_FACES,
+    max_error_mm=CUT_MAX_ERROR_MM,
+    post_smooth_iter=CUT_POST_SMOOTH_ITERATIONS,
+):
     """
     内部空洞（脳室）や多重シェルを含む断面カット用メッシュの仕上げ。
-    - keep_largest を使わない（脳室の内殻や深部灰白質を消さないため）
-    - AutoOrientNormals を使わない（脳室の内殻が外向きに反転して塗り潰されるのを防ぐため）
-    - 全三角形の符号付き体積総和（発散定理）により「外殻=外向き・内殻=内向き」を数学的に保証する
+    - keep_largest / AutoOrientNormals を使わず脳室の内殻を完全保持
+    - 削減前に非収縮スムージング（FeatureEdgeSmoothingOn）でボクセル階段を徹底除去
+    - トポロジー完全保持 vtkDecimatePro を最大3パス＋絶対幾何誤差上限(mm)で適用
+    - 削減後に超軽い非収縮スムージングで三角形の角張りを取り、滑らかな表面を実現
+    - 発散定理（符号付き体積総和）により「外殻=外向き・内殻=内向き」を数学的に保証
     """
     if poly is None or poly.GetNumberOfCells() == 0:
         raise RuntimeError("カット用メッシュが空です。")
@@ -349,17 +391,8 @@ def polish_cut_mesh(poly, taubin_iter=8, pass_band=0.1, decimate=0.0):
     cleaner.Update()
     poly = cleaner.GetOutput()
 
-    if taubin_iter > 0:
-        smoother = vtkWindowedSincPolyDataFilter()
-        smoother.SetInputData(poly)
-        smoother.SetNumberOfIterations(int(taubin_iter))
-        smoother.SetPassBand(float(pass_band))
-        smoother.BoundarySmoothingOff()
-        smoother.FeatureEdgeSmoothingOff()
-        smoother.NonManifoldSmoothingOn()
-        smoother.NormalizeCoordinatesOn()
-        smoother.Update()
-        poly = smoother.GetOutput()
+    # 1. 削減前スムージング（ボクセル階段を非収縮フィルタで滑らかに整形）
+    poly = apply_windowed_sinc(poly, taubin_iter, pass_band)
 
     tri = vtkTriangleFilter()
     tri.SetInputData(poly)
@@ -368,15 +401,62 @@ def polish_cut_mesh(poly, taubin_iter=8, pass_band=0.1, decimate=0.0):
     tri.Update()
     poly = tri.GetOutput()
 
+    # 2. 多段トポロジー完全保持ポリゴン削減
     if decimate > 0.0:
-        dec = vtkDecimatePro()
-        dec.SetInputData(poly)
-        dec.SetTargetReduction(float(decimate))
-        dec.PreserveTopologyOn()
-        dec.Update()
-        poly = dec.GetOutput()
+        n0 = poly.GetNumberOfCells()
+        r_total = min(float(decimate), 0.90)
+        target_faces = max(int(min_faces), int(round(n0 * (1.0 - r_total))))
 
-    # 発散定理による全体の正味符号付き体積チェック（外殻>0、内殻<0 → 合計が必ず正になる向きへ統一）
+        for _ in range(3):
+            cur = poly.GetNumberOfCells()
+            if cur <= int(target_faces * 1.03):
+                break
+            rem_r = min(0.85, 1.0 - (float(target_faces) / float(cur)))
+            if rem_r <= 0.02:
+                break
+
+            dec = vtkDecimatePro()
+            dec.SetInputData(poly)
+            dec.SetTargetReduction(rem_r)
+            dec.PreserveTopologyOn()
+            dec.SplittingOff()
+            dec.BoundaryVertexDeletionOff()
+            if max_error_mm is not None and float(max_error_mm) > 0.0:
+                dec.SetErrorIsAbsolute(1)
+                dec.SetAbsoluteError(float(max_error_mm))
+            dec.Update()
+            out = dec.GetOutput()
+            if out is None or out.GetNumberOfCells() == 0:
+                break
+
+            tri_p = vtkTriangleFilter()
+            tri_p.SetInputData(out)
+            tri_p.PassLinesOff()
+            tri_p.PassVertsOff()
+            tri_p.Update()
+
+            clean_p = vtkCleanPolyData()
+            clean_p.SetInputData(tri_p.GetOutput())
+            clean_p.Update()
+            next_poly = clean_p.GetOutput()
+
+            next_n = next_poly.GetNumberOfCells()
+            if next_n == 0 or next_n >= cur:
+                break
+            poly = next_poly
+            if (cur - next_n) / float(cur) < 0.03:
+                break
+
+        # 3. 削減後の微小な角張り（ファセット感）を取る超軽量仕上げ（トポロジー不変）
+        if post_smooth_iter > 0:
+            poly = apply_windowed_sinc(poly, post_smooth_iter, 0.15)
+
+        final_n = poly.GetNumberOfCells()
+        actual_red = (1.0 - float(final_n) / float(n0)) * 100.0 if n0 > 0 else 0.0
+        defects = count_mesh_defects(poly)
+        print(f"    -> 軽量化完了: {n0:,} -> {final_n:,} faces ({actual_red:.1f}%減, defects={defects})")
+
+    # 4. 発散定理による全体の正味符号付き体積チェック（外殻>0、内殻<0 → 合計が必ず正になる向きへ統一）
     pts = numpy_support.vtk_to_numpy(poly.GetPoints().GetData()).astype(np.float64)
     polys_vtk = poly.GetPolys()
     conn = numpy_support.vtk_to_numpy(polys_vtk.GetConnectivityArray())
@@ -588,12 +668,13 @@ def build_cut_ready_models(
 
     del t1_c, as_c, ctx_mask_c, aseg_full, brain_nonzero
 
-    # 3. 高解像度（0.5mm等方性）へリサンプリング
+    # 3. 高解像度等方性グリッドへリサンプリング
     orig_size = t1_crop.GetSize()
     orig_spacing = t1_crop.GetSpacing()
     new_spacing = [float(CUT_MODEL_SPACING)] * 3
     new_size = [max(4, int(round(osz * osp / nsp))) for osz, osp, nsp in zip(orig_size, orig_spacing, new_spacing)]
-    print(f"  -> 断面ボリューム構築中 ({new_size[0]}x{new_size[1]}x{new_size[2]}, {CUT_MODEL_SPACING}mm)...")
+    print(f"  -> 断面ボリューム構築中 ({new_size[0]}x{new_size[1]}x{new_size[2]}, {CUT_MODEL_SPACING}mm, "
+          f"目標削減率={CUT_DECIMATE_REDUCTION:.2f}, 最大誤差={CUT_MAX_ERROR_MM}mm)...")
 
     t1_hi = sitk.Resample(
         t1_crop, new_size, sitk.Transform(), sitk.sitkBSpline,
@@ -649,18 +730,20 @@ def build_cut_ready_models(
     del vent_base, is_choroid
 
     # 6. 脳室くり抜き済み実質マスクのクリーンアップ（外周1層ゼロ保証で100%閉曲面化）
+    vox_vol = float(CUT_MODEL_SPACING) ** 3
     solid_brain = whole_mask & (~vent_cavity)
     solid_brain[[0, -1], :, :] = False
     solid_brain[:, [0, -1], :] = False
     solid_brain[:, :, [0, -1]] = False
 
-    # 外側の浮遊ゴミ除去（最大実質塊のみ残す）
-    sb_cc = sitk.RelabelComponent(sitk.ConnectedComponent(sitk.GetImageFromArray(solid_brain.astype(np.uint8))))
-    solid_brain = (sitk.GetArrayFromImage(sb_cc) == 1)
-    del sb_cc
+    # 外側の浮遊ゴミ除去（1,000 mm^3=1mL未満のみ除去し、接合OFF時や高度萎縮時でも半球・小脳を保持）
+    min_solid_vox = max(50, int(round(1000.0 / vox_vol)))
+    solid_filtered = remove_small_components(solid_brain, min_solid_vox)
+    if np.any(solid_filtered):
+        solid_brain = solid_filtered
+    del solid_filtered
 
     # 内部の極小ピンホール（15 mm^3 未満）だけ埋め、脳室空洞は維持
-    vox_vol = float(CUT_MODEL_SPACING) ** 3
     min_cavity_vox = max(20, int(round(15.0 / vox_vol)))
     bg_clean = remove_small_components(~solid_brain, min_cavity_vox)
     solid_brain = ~bg_clean
@@ -670,13 +753,14 @@ def build_cut_ready_models(
     del bg_clean, vent_cavity
 
     # 7. 灰白質(GM) / 白質(WM) の排他分類（T1信号併用）
-    # 7a. 脳表保護帯（外表面から CUT_CORTEX_PROTECT_MM 以内は皮質を保護し白質の透けを防止）
+    # 7a. 脳表保護帯（大脳は白質透け・ボコつき防止のため厚め、小脳は活樹の細い枝を保つため薄めに保護）
     wm_img_tmp = sitk.GetImageFromArray(whole_mask.astype(np.uint8))
     wm_img_tmp.CopyInformation(t1_hi)
     dist_outer = sitk.GetArrayFromImage(
         sitk.SignedMaurerDistanceMap(wm_img_tmp, insideIsPositive=True, squaredDistance=False, useImageSpacing=True)
     )
-    outer_shell = (dist_outer > 0.0) & (dist_outer <= float(CUT_CORTEX_PROTECT_MM))
+    outer_shell_cerebrum = (dist_outer > 0.0) & (dist_outer <= float(CUT_CORTEX_PROTECT_MM))
+    outer_shell_cb = (dist_outer > 0.0) & (dist_outer <= max(0.6, float(CUT_CORTEX_PROTECT_MM) * 0.65))
     del wm_img_tmp, dist_outer, whole_mask
 
     # 確定白質（脳幹・大脳脚/視床下部・脳梁）
@@ -690,7 +774,7 @@ def build_cut_ready_models(
     if CUT_USE_T1_REFINEMENT:
         # 大脳（確定白質・確定灰白質・小脳以外）はT1信号で直接GM/WM分離（皮質形成異常を忠実再現）
         cerebrum_zone = solid_brain & (~confirmed_wm) & (~confirmed_gm) & (~is_cb)
-        cerebrum_wm = cerebrum_zone & (t1_arr >= gm_wm_thresh) & (~outer_shell)
+        cerebrum_wm = cerebrum_zone & (t1_arr >= gm_wm_thresh) & (~outer_shell_cerebrum)
 
         # 小脳は小脳白質近傍1.0mm内でT1信号併用（小脳活樹 arbor vitae を鮮明に抽出）
         if np.any(is_cb_wm_label):
@@ -703,14 +787,26 @@ def build_cut_ready_models(
             del cbw_img, dist_cbw
         else:
             cb_wm_zone = is_cb
-        cb_wm = cb_wm_zone & (t1_arr >= cb_gm_wm_thresh) & (~outer_shell)
+        cb_wm = cb_wm_zone & (t1_arr >= cb_gm_wm_thresh) & (~outer_shell_cb)
         del cerebrum_zone, cb_wm_zone
     else:
-        cerebrum_wm = np.isin(aseg_arr, [2, 41, 77]) & (~confirmed_gm) & (~outer_shell)
-        cb_wm = is_cb_wm_label
+        cerebrum_wm = np.isin(aseg_arr, [2, 41, 77]) & (~confirmed_gm) & (~outer_shell_cerebrum)
+        cb_wm = is_cb_wm_label & (~outer_shell_cb)
 
     wm_mask = (confirmed_wm | cerebrum_wm | cb_wm) & solid_brain & (~confirmed_gm)
-    del confirmed_wm, confirmed_gm, is_cb, is_cb_wm_label, cerebrum_wm, cb_wm, outer_shell, cc_mask, t1_arr, aseg_arr
+    del (
+        confirmed_wm,
+        confirmed_gm,
+        is_cb,
+        is_cb_wm_label,
+        cerebrum_wm,
+        cb_wm,
+        outer_shell_cerebrum,
+        outer_shell_cb,
+        cc_mask,
+        t1_arr,
+        aseg_arr,
+    )
 
     # 微小ノイズ粒（約6 mm^3 未満）を整理（異所性灰白質など有意な構造は確実に保持）
     min_part_vox = max(20, int(round(6.0 / vox_vol)))
@@ -720,10 +816,14 @@ def build_cut_ready_models(
     del gm_mask
 
     # 8. 連続場（暗黙的CSG）による隙間ゼロの3モデル抽出
-    smooth_sigma = max(0.20, 0.50 * float(CUT_MODEL_SPACING))
+    smooth_sigma = max(0.25, float(CUT_SMOOTH_SIGMA_SCALE) * float(CUT_MODEL_SPACING))
     sb_img = sitk.GetImageFromArray(solid_brain.astype(np.float32))
     sb_img.CopyInformation(t1_hi)
     solid_s = sitk.GetArrayFromImage(sitk.SmoothingRecursiveGaussian(sb_img, smooth_sigma))
+    # 平滑化後も外周1層を0.0固定し、FOV端接触症例でも全3モデルの閉曲面(defects=0)を保証
+    solid_s[[0, -1], :, :] = 0.0
+    solid_s[:, [0, -1], :] = 0.0
+    solid_s[:, :, [0, -1]] = 0.0
     del sb_img, solid_brain
 
     wm_img = sitk.GetImageFromArray(wm_mask.astype(np.float32))
@@ -738,8 +838,11 @@ def build_cut_ready_models(
     hollow_poly = polish_cut_mesh(
         extract_isosurface_lps(solid_field_img, 0.5),
         taubin_iter=CUT_TAUBIN_ITERATIONS,
-        pass_band=TAUBIN_PASSBAND,
-        decimate=DECIMATE_REDUCTION,
+        pass_band=CUT_TAUBIN_PASSBAND,
+        decimate=CUT_DECIMATE_REDUCTION,
+        min_faces=CUT_MIN_FACES,
+        max_error_mm=CUT_MAX_ERROR_MM,
+        post_smooth_iter=CUT_POST_SMOOTH_ITERATIONS,
     )
     write_stl(hollow_poly, os.path.join(cut_dir, "CutReady_WholeBrain_HollowVentricles.stl"))
     del solid_field_img, hollow_poly
@@ -752,22 +855,28 @@ def build_cut_ready_models(
     gm_poly = polish_cut_mesh(
         extract_isosurface_lps(gm_field_img, 0.5),
         taubin_iter=CUT_TAUBIN_ITERATIONS,
-        pass_band=TAUBIN_PASSBAND,
-        decimate=DECIMATE_REDUCTION,
+        pass_band=CUT_TAUBIN_PASSBAND,
+        decimate=CUT_DECIMATE_REDUCTION,
+        min_faces=CUT_MIN_FACES,
+        max_error_mm=CUT_MAX_ERROR_MM,
+        post_smooth_iter=CUT_POST_SMOOTH_ITERATIONS,
     )
     write_stl(gm_poly, os.path.join(cut_dir, "CutReady_GrayMatter.stl"))
     del gm_field, gm_field_img, gm_poly
 
-    # ②-2 白質パーツSTL（GM/WM境界面のみ +0.03 ≒ 約0.04mm 微小噛み合わせでマルチカラー剥がれ防止）
+    # ②-2 白質パーツSTL（GM/WM境界面のみ +0.08 ≒ 約0.08mm 微小噛み合わせで削減時の隙間＆剥がれを防止）
     print("  -> ②-2 白質STL (CutReady_WhiteMatter.stl) を抽出中...")
-    wm_field = np.minimum(solid_s, wm_s + 0.03).astype(np.float32)
+    wm_field = np.minimum(solid_s, wm_s + 0.08).astype(np.float32)
     wm_field_img = sitk.GetImageFromArray(wm_field)
     wm_field_img.CopyInformation(t1_hi)
     wm_poly = polish_cut_mesh(
         extract_isosurface_lps(wm_field_img, 0.5),
         taubin_iter=CUT_TAUBIN_ITERATIONS,
-        pass_band=TAUBIN_PASSBAND,
-        decimate=DECIMATE_REDUCTION,
+        pass_band=CUT_TAUBIN_PASSBAND,
+        decimate=CUT_DECIMATE_REDUCTION,
+        min_faces=max(90_000, int(CUT_MIN_FACES // 2)),
+        max_error_mm=CUT_MAX_ERROR_MM,
+        post_smooth_iter=CUT_POST_SMOOTH_ITERATIONS,
     )
     write_stl(wm_poly, os.path.join(cut_dir, "CutReady_WhiteMatter.stl"))
     del wm_field, wm_field_img, wm_poly, solid_s, wm_s, t1_hi
@@ -1177,27 +1286,56 @@ def render_spin_media(poly, mp4_path, gif_path):
     mp4_mb = os.path.getsize(mp4_path) / (1024 * 1024)
     print(f"  [MP4出力] {os.path.basename(mp4_path)} ({mp4_mb:.2f} MB, {out_size}x{out_size}, {VIDEO_FPS}fps)")
 
-    # note用 2パスパレット最適化GIF生成
-    gif_vf = (
-        f"fps={int(GIF_FPS)},"
-        f"scale={int(GIF_SIZE)}:{int(GIF_SIZE)}:flags=lanczos,"
-        f"split[s0][s1];"
-        f"[s0]palettegen=max_colors={int(GIF_MAX_COLORS)}:stats_mode=diff[p];"
-        f"[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
-    )
-    gif_cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-i", mp4_path,
-        "-vf", gif_vf,
-        "-loop", "0",
-        gif_path,
+    # note用 2パスパレット最適化GIF生成（弱ディザ＋bicubic＋目標上限MB超過時の自動段階軽量化）
+    base_size = max(160, int(GIF_SIZE) - (int(GIF_SIZE) % 2))
+    base_fps = max(6, int(GIF_FPS))
+    base_colors = max(16, min(256, int(GIF_MAX_COLORS)))
+    gif_presets = [
+        (base_size, base_fps, base_colors, "bayer:bayer_scale=5"),
+        (min(base_size, 440), min(base_fps, 12), min(base_colors, 32), "bayer:bayer_scale=5"),
+        (min(base_size, 400), min(base_fps, 10), min(base_colors, 24), "none"),
     ]
-    res = subprocess.run(gif_cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"ffmpeg GIF変換に失敗しました (code={res.returncode}):\n{res.stderr}")
 
-    gif_mb = os.path.getsize(gif_path) / (1024 * 1024)
-    print(f"  [GIF出力] {os.path.basename(gif_path)} ({gif_mb:.2f} MB, {GIF_SIZE}x{GIF_SIZE}, {GIF_FPS}fps, note用)")
+    seen_presets = set()
+    final_spec = (base_size, base_fps, base_colors)
+    gif_mb = 0.0
+
+    for idx, (g_size, g_fps, g_colors, dither_opt) in enumerate(gif_presets):
+        g_size = max(160, int(g_size) - (int(g_size) % 2))
+        preset_key = (g_size, g_fps, g_colors, dither_opt)
+        if preset_key in seen_presets:
+            continue
+        seen_presets.add(preset_key)
+
+        gif_vf = (
+            f"fps={g_fps},"
+            f"scale={g_size}:{g_size}:flags=bicubic,"
+            f"split[s0][s1];"
+            f"[s0]palettegen=max_colors={g_colors}:stats_mode=diff[p];"
+            f"[s1][p]paletteuse=dither={dither_opt}:diff_mode=rectangle"
+        )
+        gif_cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-i", mp4_path,
+            "-vf", gif_vf,
+            "-loop", "0",
+            gif_path,
+        ]
+        res = subprocess.run(gif_cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"ffmpeg GIF変換に失敗しました (code={res.returncode}):\n{res.stderr}")
+
+        gif_mb = os.path.getsize(gif_path) / (1024 * 1024)
+        final_spec = (g_size, g_fps, g_colors)
+        if not GIF_TARGET_MAX_MB or gif_mb <= float(GIF_TARGET_MAX_MB):
+            break
+        if idx + 1 < len(gif_presets):
+            print(f"    -> GIFサイズ超過 ({gif_mb:.2f} MB > {GIF_TARGET_MAX_MB} MB) のため軽量プリセットで再最適化中...")
+
+    print(
+        f"  [GIF出力] {os.path.basename(gif_path)} "
+        f"({gif_mb:.2f} MB, {final_spec[0]}x{final_spec[0]}, {final_spec[1]}fps, {final_spec[2]}色, note用)"
+    )
 
 
 def convert_pial_to_lps_poly(pial_path, ref_nib):
@@ -1307,11 +1445,13 @@ def process_subject(subject_dir, output_dir):
     aseg_crop = sitk.RegionOfInterest(aseg_img, size=roi_size, index=roi_index)
     cereb_crop = sitk.RegionOfInterest(cereb_img, size=roi_size, index=roi_index) if cereb_img else None
 
-    # 4. しきい値自動算出
+    # 4. しきい値自動算出（欠損・術後症例でもNaNにならない安全ガード付き）
     t1_crop_arr = sitk.GetArrayFromImage(t1_crop)
     aseg_crop_arr = sitk.GetArrayFromImage(aseg_crop)
-    gm_med = float(np.median(t1_crop_arr[np.isin(aseg_crop_arr, [8, 47])]))
-    wm_med = float(np.median(t1_crop_arr[np.isin(aseg_crop_arr, [7, 46, 16])]))
+    gm_vals_cb = t1_crop_arr[np.isin(aseg_crop_arr, [8, 47])]
+    wm_vals_cb = t1_crop_arr[np.isin(aseg_crop_arr, [7, 46, 16])]
+    wm_med = float(np.median(wm_vals_cb)) if len(wm_vals_cb) > 0 else 100.0
+    gm_med = float(np.median(gm_vals_cb)) if len(gm_vals_cb) > 0 else wm_med * 0.75
     csf_vals = t1_crop_arr[np.isin(aseg_crop_arr, [15, 24])]
 
     if THRESHOLD is not None:
