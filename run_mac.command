@@ -8,7 +8,7 @@ on_exit() {
     echo ""
     echo "[エラー] 処理が中断されました (終了コード: $ec)。上のログを確認してください。"
     if [ -t 0 ]; then
-      read -p "Enterキーで閉じます..."
+      read -r -p "Enterキーで閉じます..."
     fi
   fi
 }
@@ -19,7 +19,8 @@ if command -v caffeinate >/dev/null 2>&1; then
 fi
 
 # === 設定 ===
-FASTSURFER_IMAGE="deepmi/fastsurfer:cpu-latest"
+# 実在確認済みタグへ固定
+FASTSURFER_IMAGE="${FASTSURFER_IMAGE:-deepmi/fastsurfer:cpu-v2.6.1}"
 STL_IMAGE="brain-stl-builder:latest"
 THREADS=4   # RAM 16GB環境で安全。32GB以上なら 6〜8 に増やせます
 # ============
@@ -37,13 +38,17 @@ if [ ! -f "./license.txt" ]; then
   exit 1
 fi
 
-echo "=== DICOM変換＋STL生成コンテナを確認・更新中（変更なければ数秒） ==="
+echo "=== DICOM変換＋STL/動画生成コンテナを確認・更新中（変更なければ数秒） ==="
 docker build --platform linux/amd64 -t "$STL_IMAGE" .
 
-# 誤って input/ 直下に .dcm を裸置きしていないかチェック
+# 誤って input/ 直下に .dcm を裸置きしていないかチェック（macOS Bash 3.2 + set -u 安全版）
 shopt -s nullglob
-LOOSE_DCMS=(input/*.dcm input/*.DCM)
-if [ ${#LOOSE_DCMS[@]} -gt 0 ]; then
+HAS_LOOSE_DCM=0
+for _dcm in input/*.dcm input/*.DCM; do
+  HAS_LOOSE_DCM=1
+  break
+done
+if [ "$HAS_LOOSE_DCM" -eq 1 ]; then
   echo "[警告] input/ フォルダ直下に .dcm ファイルが直接置かれています！"
   echo "DICOMファイルは必ず『症例名のサブフォルダ（例: input/case01/）』の中に入れてください。"
   echo ""
@@ -63,7 +68,7 @@ is_fastsurfer_complete() {
 
 run_stl_only() {
   local sid="$1"
-  echo "-> STL データを自動生成中 ($sid)..."
+  echo "-> STL・GLB・回転動画データを自動生成中 ($sid)..."
   docker run --rm --platform linux/amd64 \
     -u "$(id -u):$(id -g)" \
     -v "$PWD/fastsurfer_out:/fs_out:ro" \
@@ -83,7 +88,7 @@ run_case() {
 
   echo "-> FastSurfer 状態を確認中 ($sid)..."
   if is_fastsurfer_complete "$sid"; then
-    echo "-> FastSurfer解析完了済みのためスキップし、STL生成へ進みます。"
+    echo "-> FastSurfer解析完了済みのためスキップし、STL・動画生成へ進みます。"
   else
     if [ -f "fastsurfer_out/$sid/.fastsurfer_running" ]; then
       echo "-> 前回の途中中断を検知したため、不完全な解析フォルダを初期化してやり直します。"
@@ -152,8 +157,8 @@ for d in input/*/; do
   echo " [DICOM] 症例処理中: $sid (input/$sid/)"
   echo "============================================================"
 
-  # FastSurfer未完了かつ変換済みNIfTIが無ければ自動変換
-  if ! is_fastsurfer_complete "$sid" && [ ! -f "work_nifti/$sid.nii.gz" ]; then
+  # FastSurfer未完了かつ有効な変換済みNIfTIが無ければ自動変換
+  if ! is_fastsurfer_complete "$sid" && [ ! -s "work_nifti/$sid.nii.gz" ]; then
     docker run --rm --platform linux/amd64 \
       -u "$(id -u):$(id -g)" \
       -v "$PWD/input:/in_dicom:ro" \
@@ -167,7 +172,7 @@ for d in input/*/; do
   run_case "$sid" "$PWD/work_nifti" "$sid.nii.gz"
 done
 
-# 3) input/ になく fastsurfer_out/ に直接置かれた解析済み症例のSTL生成
+# 3) input/ になく fastsurfer_out/ に直接置かれた解析済み症例のSTL・動画生成
 for d in fastsurfer_out/*/; do
   d="${d%/}"
   sid="$(basename "$d")"
@@ -178,7 +183,7 @@ for d in fastsurfer_out/*/; do
     TOTAL=$((TOTAL + 1))
     echo ""
     echo "============================================================"
-    echo " [FastSurfer済] STLのみ生成: $sid (fastsurfer_out/$sid/)"
+    echo " [FastSurfer済] STL・動画のみ生成: $sid (fastsurfer_out/$sid/)"
     echo "============================================================"
     run_stl_only "$sid"
   fi
@@ -192,5 +197,5 @@ else
 fi
 
 if [ -t 0 ]; then
-  read -p "Enterキーで閉じます..."
+  read -r -p "Enterキーで閉じます..."
 fi

@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
 import argparse
+import json
 import os
+import struct
+import subprocess
 import sys
+import tempfile
+
+# VTKインポート前にOSMesaオフスクリーン描画を固定（ヘッドレスDockerでのEGLエラー防止）
+os.environ.setdefault("VTK_DEFAULT_OPENGL_WINDOW", "vtkOSOpenGLRenderWindow")
+
 import numpy as np
 import nibabel as nib
 import SimpleITK as sitk
 
+import vtkmodules.vtkRenderingOpenGL2  # noqa: F401  (OpenGL2オブジェクトファクトリ登録に必須)
 from vtkmodules.vtkCommonCore import vtkPoints, VTK_FLOAT
 from vtkmodules.vtkCommonDataModel import vtkImageData, vtkPolyData, vtkCellArray
 from vtkmodules.vtkCommonMath import vtkMatrix4x4
@@ -17,6 +26,7 @@ from vtkmodules.vtkFiltersCore import (
     vtkWindowedSincPolyDataFilter,
     vtkTriangleFilter,
     vtkDecimatePro,
+    vtkQuadricDecimation,
     vtkPolyDataNormals,
     vtkAppendPolyData,
     vtkReverseSense,
@@ -24,21 +34,30 @@ from vtkmodules.vtkFiltersCore import (
 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
 from vtkmodules.vtkFiltersModeling import vtkFillHolesFilter
 from vtkmodules.vtkIOGeometry import vtkSTLWriter
+from vtkmodules.vtkRenderingCore import (
+    vtkActor,
+    vtkLightKit,
+    vtkPolyDataMapper,
+    vtkRenderer,
+    vtkRenderWindow,
+    vtkWindowToImageFilter,
+)
+from vtkmodules.vtkRenderingOpenGL2 import vtkRenderStepsPass, vtkSSAOPass
 from vtkmodules.util import numpy_support
 
 # ==============================================================================
 # 【調整パラメータ】必要に応じてここだけ変更してください
 # ==============================================================================
 # 小脳・脳幹（T1連続値抽出）
-PREFER_BRAINMASK = False     # True: brainmask.mgzを優先（硬膜をより強く除去） / False: T1.mgz優先
-UPSAMPLE_SPACING = 0.5       # アップサンプリング解像度 [mm]
-CEREB_DILATE_MM = 0.3        # 小脳マスクの外側膨張量 [mm]
-BRAINSTEM_DILATE_MM = 1.2    # 脳幹マスクの外側膨張量 [mm]
-THRESHOLD = None             # Noneで自動算出
+PREFER_BRAINMASK = False      # True: brainmask.mgzを優先（硬膜をより強く除去） / False: T1.mgz優先
+UPSAMPLE_SPACING = 0.5        # アップサンプリング解像度 [mm]
+CEREB_DILATE_MM = 0.3         # 小脳マスクの外側膨張量 [mm]
+BRAINSTEM_DILATE_MM = 1.2     # 脳幹マスクの外側膨張量 [mm]
+THRESHOLD = None              # Noneで自動算出
 
 # 辺縁の薄い殻・浮遊ゴミの自動除去
-CLEAN_OPEN_MM = 0.8          # 薄い膜・細いブリッジを切断する収縮量 [mm]
-CLEAN_MARGIN_MM = 0.35       # コア再展開時の表面保護マージン [mm]
+CLEAN_OPEN_MM = 0.8           # 薄い膜・細いブリッジを切断する収縮量 [mm]
+CLEAN_MARGIN_MM = 0.35        # コア再展開時の表面保護マージン [mm]
 
 # CerebNet による小脳主要裂の溝彫り
 USE_CEREBNET_GROOVE = True
@@ -51,20 +70,53 @@ HIPPO_EXPAND_MM = 0.3
 HIPPO_SMOOTH_SIGMA = 0.6
 
 # メッシュ仕上げ（非収縮 Taubin スムージング）
-TAUBIN_ITERATIONS = 15       # 小脳・脳幹用
+TAUBIN_ITERATIONS = 15        # 小脳・脳幹用
 TAUBIN_PASSBAND = 0.1
-PIAL_TAUBIN_ITERATIONS = 5   # 大脳 lh.pial / rh.pial 用の軽いスムージング（0で無加工）
-DECIMATE_REDUCTION = 0.0     # ポリゴン削減率（0.0=削減なし）
+PIAL_TAUBIN_ITERATIONS = 5    # 大脳 lh.pial / rh.pial 用の軽いスムージング（0で無加工）
+DECIMATE_REDUCTION = 0.0      # STL自体のポリゴン削減率（0.0=削減なし）
+
+# ------------------------------------------------------------------------------
+# 【拡張出力】全脳統合STL / パワポ用軽量GLB / 回転MP4・note用GIF
+# ------------------------------------------------------------------------------
+EXPORT_WHOLE_STL = True       # WholeBrain_Combined.stl（左右大脳＋小脳＋脳幹＋海馬扁桃体）
+EXPORT_LIGHT_GLB = True       # WholeBrain_light.glb（PowerPoint 3D埋め込み用・ライトグレー）
+RENDER_SPIN_MEDIA = True      # brain_spin.mp4（パワポ・LINE用）＋ brain_spin_note.gif（note用）
+
+# 見た目（GLB・動画共通のライトグレー）
+BRAIN_COLOR_SRGB = (0.76, 0.78, 0.80)   # 脳の色（sRGB 0〜1。0.74〜0.80推奨）
+GLB_ROUGHNESS = 0.62                    # GLBのマット感（0.55〜0.70推奨）
+GLB_TARGET_FACES = 140_000              # パワポ用GLBの目標総ポリゴン数（10〜18万推奨・約3〜4MB）
+
+# 回転アニメーション設定
+VIDEO_BG_COLOR = (1.0, 1.0, 1.0)        # 背景色（純白 (1,1,1) / 濃灰 (0.10,0.11,0.13) 等）
+VIDEO_SIZE = 720                        # MP4解像度 [px]（正方形・偶数に自動補正）
+RENDER_SUPERSAMPLE = 1.2                # 描画時スーパーサンプリング倍率（ジャギー除去）
+VIDEO_FPS = 24                          # MP4フレームレート
+VIDEO_FRAMES = 120                      # 1周の総フレーム数（24fps × 120 = 5.0秒/周）
+VIDEO_ELEVATION_DEG = 16.0              # カメラ見下ろし角度 [度]（12〜20度推奨）
+ENABLE_SSAO = True                      # 脳溝の奥を自然に暗くするアンビエントオクルージョン
+
+# note用GIF設定（note上限20MBに対し安全圏の約1.5〜3.5MBで生成）
+GIF_SIZE = 640                          # GIF解像度 [px]
+GIF_FPS = 16                            # GIFフレームレート（5秒 × 16fps = 80フレーム）
+GIF_MAX_COLORS = 128                    # パレット色数（モノトーン系なら128色で十分滑らか）
 # ==============================================================================
 
 RAS2LPS = np.diag([-1.0, -1.0, 1.0, 1.0])
 
 
+def srgb_to_linear(c):
+    c = max(0.0, min(1.0, float(c)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
 def nib_to_sitk_lps(nib_img, dtype=np.float32):
     """NiBabel画像（RAS）を3D Slicerと同一のLPS座標系SimpleITK画像へ変換"""
     data = np.asarray(nib_img.dataobj, dtype=dtype)
-    if data.ndim == 4:
-        data = np.squeeze(data, axis=-1)
+    if data.ndim == 4 and data.shape[-1] == 1:
+        data = data[..., 0]
+    if data.ndim != 3:
+        raise RuntimeError(f"3Dボリュームではありません: shape={data.shape}")
 
     lps_affine = RAS2LPS @ nib_img.affine.astype(np.float64)
     spacing = np.linalg.norm(lps_affine[:3, :3], axis=0)
@@ -180,6 +232,8 @@ def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate
 
     tri = vtkTriangleFilter()
     tri.SetInputData(poly)
+    tri.PassLinesOff()
+    tri.PassVertsOff()
     tri.Update()
     poly = tri.GetOutput()
 
@@ -196,6 +250,68 @@ def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate
     normals.ConsistencyOn()
     normals.SplittingOff()
     normals.AutoOrientNormalsOn()
+    normals.ComputePointNormalsOn()
+    normals.ComputeCellNormalsOff()
+    normals.Update()
+    return normals.GetOutput()
+
+
+def append_meshes(polys):
+    appender = vtkAppendPolyData()
+    for p in polys:
+        appender.AddInputData(p)
+    appender.Update()
+
+    tri = vtkTriangleFilter()
+    tri.SetInputData(appender.GetOutput())
+    tri.PassLinesOff()
+    tri.PassVertsOff()
+    tri.Update()
+
+    cleaner = vtkCleanPolyData()
+    cleaner.SetInputData(tri.GetOutput())
+    cleaner.Update()
+    return cleaner.GetOutput()
+
+
+def decimate_part_for_glb(part_poly, reduction):
+    """単一パーツごとに体積保持Quadricデシメーション＋外向き法線再計算を行う"""
+    n_cells = part_poly.GetNumberOfCells()
+    if reduction <= 0.01 or n_cells <= 2000:
+        return part_poly
+
+    # 小パーツ（海馬・扁桃体など）が潰れすぎないよう下限2000面を保護
+    max_safe_reduction = max(0.0, 1.0 - (2000.0 / float(n_cells)))
+    actual_reduction = min(float(reduction), max_safe_reduction, 0.92)
+    if actual_reduction <= 0.01:
+        return part_poly
+
+    tri = vtkTriangleFilter()
+    tri.SetInputData(part_poly)
+    tri.PassLinesOff()
+    tri.PassVertsOff()
+    tri.Update()
+
+    dec = vtkQuadricDecimation()
+    dec.SetInputData(tri.GetOutput())
+    dec.SetTargetReduction(actual_reduction)
+    dec.VolumePreservationOn()
+    dec.Update()
+    out = dec.GetOutput()
+    if out is None or out.GetNumberOfCells() == 0:
+        return part_poly
+
+    cleaner = vtkCleanPolyData()
+    cleaner.SetInputData(out)
+    cleaner.Update()
+
+    normals = vtkPolyDataNormals()
+    normals.SetInputData(cleaner.GetOutput())
+    normals.ConsistencyOn()
+    normals.SplittingOff()
+    normals.AutoOrientNormalsOn()
+    normals.ComputePointNormalsOn()
+    normals.ComputeCellNormalsOff()
     normals.Update()
     return normals.GetOutput()
 
@@ -208,8 +324,380 @@ def write_stl(poly, filepath):
     if writer.Write() != 1:
         raise RuntimeError(f"STLの書き出しに失敗しました: {filepath}")
     b = poly.GetBounds()
-    print(f"  [STL出力] {os.path.basename(filepath)} (faces: {poly.GetNumberOfCells():,}, "
-          f"LPS bounds: X[{b[0]:.1f},{b[1]:.1f}] Y[{b[2]:.1f},{b[3]:.1f}] Z[{b[4]:.1f},{b[5]:.1f}])")
+    mb = os.path.getsize(filepath) / (1024 * 1024)
+    print(f"  [STL出力] {os.path.basename(filepath)} ({mb:.2f} MB, faces: {poly.GetNumberOfCells():,}, "
+          f"LPS: X[{b[0]:.1f},{b[1]:.1f}] Y[{b[2]:.1f},{b[3]:.1f}] Z[{b[4]:.1f},{b[5]:.1f}])")
+
+
+def write_glb(poly, filepath, color_srgb=BRAIN_COLOR_SRGB, roughness=GLB_ROUGHNESS):
+    """
+    LPS(mm)のvtkPolyDataを glTF 2.0 準拠バイナリ(.glb)へ直接出力する。
+    - 座標系: LPS(mm) -> glTF右手系 Y-up(m)、中心原点、(X, Y, Z)_gltf = (X_lps, Z_lps, -Y_lps)
+      ※行列式 +1 の直交回転のため左右反転なし・三角面巻き順維持・PowerPointのターンテーブルが水平回転
+    - 色空間: sRGB -> Linear RGB へ変換して PBR baseColorFactor に設定
+    """
+    tri = vtkTriangleFilter()
+    tri.SetInputData(poly)
+    tri.PassLinesOff()
+    tri.PassVertsOff()
+    tri.Update()
+
+    cleaner = vtkCleanPolyData()
+    cleaner.SetInputData(tri.GetOutput())
+    cleaner.Update()
+    mesh = cleaner.GetOutput()
+
+    normals_vtk = mesh.GetPointData().GetNormals()
+    if normals_vtk is None:
+        nf = vtkPolyDataNormals()
+        nf.SetInputData(mesh)
+        nf.ConsistencyOn()
+        nf.SplittingOff()
+        nf.AutoOrientNormalsOff()
+        nf.ComputePointNormalsOn()
+        nf.ComputeCellNormalsOff()
+        nf.Update()
+        mesh = nf.GetOutput()
+        normals_vtk = mesh.GetPointData().GetNormals()
+
+    verts_lps = numpy_support.vtk_to_numpy(mesh.GetPoints().GetData()).astype(np.float64)
+    norms_lps = numpy_support.vtk_to_numpy(normals_vtk).astype(np.float64)
+
+    polys_vtk = mesh.GetPolys()
+    conn = numpy_support.vtk_to_numpy(polys_vtk.GetConnectivityArray())
+    offs = numpy_support.vtk_to_numpy(polys_vtk.GetOffsetsArray())
+    if len(conn) == 0 or not np.all(np.diff(offs) == 3):
+        raise RuntimeError("GLB出力用の三角形メッシュ抽出に失敗しました。")
+
+    indices = np.ascontiguousarray(conn, dtype="<u4")
+
+    # LPS(mm) -> glTF Y-up(m), 原点中央揃え, 前面(+Z) = Anterior(-Y_lps)
+    center = 0.5 * (verts_lps.min(axis=0) + verts_lps.max(axis=0))
+    v = (verts_lps - center) * 0.001
+    verts_gltf = np.empty_like(v, dtype="<f4")
+    verts_gltf[:, 0] = v[:, 0]
+    verts_gltf[:, 1] = v[:, 2]
+    verts_gltf[:, 2] = -v[:, 1]
+    verts_gltf = np.ascontiguousarray(np.nan_to_num(verts_gltf, nan=0.0, posinf=0.0, neginf=0.0), dtype="<f4")
+
+    norms_gltf = np.empty_like(norms_lps, dtype=np.float64)
+    norms_gltf[:, 0] = norms_lps[:, 0]
+    norms_gltf[:, 1] = norms_lps[:, 2]
+    norms_gltf[:, 2] = -norms_lps[:, 1]
+    norms_gltf = np.nan_to_num(norms_gltf, nan=0.0, posinf=0.0, neginf=0.0)
+    lengths = np.linalg.norm(norms_gltf, axis=1, keepdims=True)
+    zero_mask = lengths[:, 0] < 1e-8
+    lengths[zero_mask] = 1.0
+    norms_gltf = (norms_gltf / lengths).astype("<f4")
+    norms_gltf[zero_mask] = np.array([0.0, 1.0, 0.0], dtype="<f4")
+    norms_gltf = np.ascontiguousarray(norms_gltf, dtype="<f4")
+
+    idx_bytes = indices.tobytes()
+    pos_bytes = verts_gltf.tobytes()
+    nrm_bytes = norms_gltf.tobytes()
+
+    offset_idx = 0
+    offset_pos = len(idx_bytes)
+    offset_nrm = offset_pos + len(pos_bytes)
+    bin_data = idx_bytes + pos_bytes + nrm_bytes
+    bin_pad = (-len(bin_data)) % 4
+    if bin_pad:
+        bin_data += b"\x00" * bin_pad
+
+    base_color_linear = [srgb_to_linear(c) for c in color_srgb] + [1.0]
+
+    gltf = {
+        "asset": {"version": "2.0", "generator": "brain3d-stl-pipeline"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "name": "WholeBrain"}],
+        "materials": [
+            {
+                "name": "LightGrayBrain",
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": base_color_linear,
+                    "metallicFactor": 0.0,
+                    "roughnessFactor": float(roughness),
+                },
+                "doubleSided": False,
+            }
+        ],
+        "meshes": [
+            {
+                "name": "WholeBrain",
+                "primitives": [
+                    {
+                        "attributes": {"POSITION": 1, "NORMAL": 2},
+                        "indices": 0,
+                        "material": 0,
+                        "mode": 4,
+                    }
+                ],
+            }
+        ],
+        "buffers": [{"byteLength": len(bin_data)}],
+        "bufferViews": [
+            {
+                "buffer": 0,
+                "byteOffset": offset_idx,
+                "byteLength": len(idx_bytes),
+                "target": 34963,
+            },
+            {
+                "buffer": 0,
+                "byteOffset": offset_pos,
+                "byteLength": len(pos_bytes),
+                "target": 34962,
+            },
+            {
+                "buffer": 0,
+                "byteOffset": offset_nrm,
+                "byteLength": len(nrm_bytes),
+                "target": 34962,
+            },
+        ],
+        "accessors": [
+            {
+                "bufferView": 0,
+                "componentType": 5125,
+                "count": int(len(indices)),
+                "type": "SCALAR",
+                "min": [int(indices.min())],
+                "max": [int(indices.max())],
+            },
+            {
+                "bufferView": 1,
+                "componentType": 5126,
+                "count": int(len(verts_gltf)),
+                "type": "VEC3",
+                "min": [float(x) for x in verts_gltf.min(axis=0)],
+                "max": [float(x) for x in verts_gltf.max(axis=0)],
+            },
+            {
+                "bufferView": 2,
+                "componentType": 5126,
+                "count": int(len(norms_gltf)),
+                "type": "VEC3",
+            },
+        ],
+    }
+
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    json_pad = (-len(json_bytes)) % 4
+    if json_pad:
+        json_bytes += b" " * json_pad
+
+    total_length = 12 + 8 + len(json_bytes) + 8 + len(bin_data)
+    with open(filepath, "wb") as f:
+        f.write(struct.pack("<4sII", b"glTF", 2, total_length))
+        f.write(struct.pack("<I4s", len(json_bytes), b"JSON"))
+        f.write(json_bytes)
+        f.write(struct.pack("<I4s", len(bin_data), b"BIN\x00"))
+        f.write(bin_data)
+
+    mb = os.path.getsize(filepath) / (1024 * 1024)
+    print(f"  [GLB出力] {os.path.basename(filepath)} ({mb:.2f} MB, faces: {len(indices) // 3:,})")
+
+
+def render_spin_media(poly, mp4_path, gif_path):
+    """
+    ライトグレーの全脳360度水平回転アニメーション（MP4 + note用GIF）をOSMesaオフスクリーン描画で自動生成する。
+    """
+    out_size = int(VIDEO_SIZE) + (int(VIDEO_SIZE) % 2)
+    render_size = int(round(out_size * max(1.0, float(RENDER_SUPERSAMPLE))))
+    render_size += render_size % 2
+    n_frames = max(12, int(VIDEO_FRAMES))
+
+    verts = numpy_support.vtk_to_numpy(poly.GetPoints().GetData()).astype(np.float64)
+    center = 0.5 * (verts.min(axis=0) + verts.max(axis=0))
+    max_r = float(np.linalg.norm(verts - center, axis=1).max())
+    scene_size = max(2.0 * max_r, 1.0)
+
+    mapper = vtkPolyDataMapper()
+    mapper.SetInputData(poly)
+    mapper.ScalarVisibilityOff()
+
+    actor = vtkActor()
+    actor.SetMapper(mapper)
+    prop = actor.GetProperty()
+    prop.SetColor(*BRAIN_COLOR_SRGB)
+    prop.SetAmbient(0.16)
+    prop.SetDiffuse(0.80)
+    prop.SetSpecular(0.12)
+    prop.SetSpecularPower(22.0)
+    prop.SetInterpolationToPhong()
+    prop.BackfaceCullingOn()
+
+    renderer = vtkRenderer()
+    renderer.AutomaticLightCreationOff()
+    renderer.AddActor(actor)
+    renderer.SetBackground(*VIDEO_BG_COLOR)
+
+    # カメラ追従のニュートラル3点＋ヘッドライト（360度どこから見ても均一な陰影）
+    light_kit = vtkLightKit()
+    light_kit.SetKeyLightIntensity(0.85)
+    light_kit.SetKeyToFillRatio(2.8)
+    light_kit.SetKeyToHeadRatio(3.0)
+    light_kit.SetKeyToBackRatio(2.2)
+    light_kit.SetKeyLightWarmth(0.50)
+    light_kit.SetFillLightWarmth(0.50)
+    light_kit.SetBackLightWarmth(0.50)
+    light_kit.SetHeadLightWarmth(0.50)
+    light_kit.AddLightsToRenderer(renderer)
+
+    render_window = vtkRenderWindow()
+    render_window.SetOffScreenRendering(1)
+    render_window.SetSize(render_size, render_size)
+    render_window.SetMultiSamples(0)  # スーパーサンプリング縮小でアンチエイリアス（SSAOとの競合回避）
+    render_window.AddRenderer(renderer)
+
+    ssao_active = False
+    if ENABLE_SSAO:
+        try:
+            basic_passes = vtkRenderStepsPass()
+            ssao = vtkSSAOPass()
+            ssao.SetRadius(0.05 * scene_size)
+            ssao.SetBias(0.002 * scene_size)
+            ssao.SetKernelSize(32)
+            ssao.BlurOn()
+            ssao.SetDelegatePass(basic_passes)
+            renderer.SetPass(ssao)
+            ssao_active = True
+        except Exception as e:
+            print(f"  [動画] SSAO初期化をスキップし標準シェーディングへ切り替えます: {e}")
+
+    fov_deg = 30.0
+    dist = (max_r / np.sin(np.radians(fov_deg * 0.5))) * 1.15
+    elev_rad = np.radians(float(VIDEO_ELEVATION_DEG))
+    r_horiz = dist * np.cos(elev_rad)
+    cam_z = center[2] + dist * np.sin(elev_rad)
+    clip_near = max(1.0, dist - max_r * 1.6)
+    clip_far = dist + max_r * 1.6
+
+    camera = renderer.GetActiveCamera()
+    camera.SetViewAngle(fov_deg)
+    camera.SetFocalPoint(float(center[0]), float(center[1]), float(center[2]))
+    camera.SetViewUp(0.0, 0.0, 1.0)
+    camera.SetClippingRange(clip_near, clip_far)
+
+    def set_camera_angle(frame_idx):
+        theta = 2.0 * np.pi * frame_idx / n_frames
+        cam_x = center[0] + r_horiz * np.sin(theta)
+        cam_y = center[1] - r_horiz * np.cos(theta)
+        camera.SetPosition(float(cam_x), float(cam_y), float(cam_z))
+
+    w2i = vtkWindowToImageFilter()
+    w2i.SetInput(render_window)
+    w2i.SetInputBufferTypeToRGB()
+    w2i.ReadFrontBufferOff()
+
+    def capture_frame():
+        render_window.Render()
+        w2i.Modified()
+        w2i.Update()
+        vtk_img = w2i.GetOutput()
+        w, h, _ = vtk_img.GetDimensions()
+        scalars = vtk_img.GetPointData().GetScalars()
+        if scalars is None or w == 0 or h == 0:
+            raise RuntimeError("OSMesaオフスクリーン描画で有効なフレームを取得できませんでした。")
+        n_comp = scalars.GetNumberOfComponents()
+        arr = numpy_support.vtk_to_numpy(scalars).reshape(h, w, n_comp)
+        if n_comp > 3:
+            arr = arr[:, :, :3]
+        return np.ascontiguousarray(arr[::-1, :, :], dtype=np.uint8)
+
+    # フレーム0で描画テスト（SSAOで単色フレームになった場合は標準シェーディングへ自動フォールバック）
+    set_camera_angle(0)
+    try:
+        frame0 = capture_frame()
+        if ssao_active and float(frame0.std()) < 1.0:
+            raise RuntimeError("SSAO出力が単色フレームになりました")
+    except Exception as e:
+        if ssao_active:
+            print(f"  [動画] SSAO描画の異常を検知したため標準シェーディングへ切り替えます: {e}")
+            renderer.SetPass(None)
+            ssao_active = False
+            frame0 = capture_frame()
+        else:
+            render_window.Finalize()
+            raise
+
+    if float(frame0.std()) < 1.0:
+        render_window.Finalize()
+        raise RuntimeError("オフスクリーン描画結果が単色フレームです（OpenGL/OSMesa設定を確認してください）。")
+
+    h, w, _ = frame0.shape
+    print(f"  [動画] 回転レンダリング開始 ({n_frames} frames, {w}x{h} -> {out_size}x{out_size}, "
+          f"SSAO={'ON' if ssao_active else 'OFF'})...")
+
+    # MP4エンコード（ffmpegへ生RGBフレームを直接パイプ・一時PNG不要）
+    mp4_cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-pix_fmt", "rgb24",
+        "-s", f"{w}x{h}",
+        "-r", str(int(VIDEO_FPS)),
+        "-i", "-",
+        "-vf", f"scale={out_size}:{out_size}:flags=lanczos",
+        "-c:v", "libx264",
+        "-pix_fmt", "yuv420p",
+        "-profile:v", "high",
+        "-crf", "18",
+        "-movflags", "+faststart",
+        mp4_path,
+    ]
+
+    with tempfile.TemporaryFile() as err_log:
+        proc = subprocess.Popen(mp4_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_log)
+        try:
+            proc.stdin.write(frame0.tobytes())
+            for i in range(1, n_frames):
+                set_camera_angle(i)
+                frame = capture_frame()
+                proc.stdin.write(frame.tobytes())
+                if (i + 1) % 30 == 0 or (i + 1) == n_frames:
+                    print(f"    -> 描画進捗: {i + 1}/{n_frames} frames")
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            render_window.Finalize()
+
+        ret = proc.wait()
+        if ret != 0:
+            err_log.seek(0)
+            msg = err_log.read().decode("utf-8", errors="replace")
+            raise RuntimeError(f"ffmpeg MP4エンコードに失敗しました (code={ret}):\n{msg}")
+
+    mp4_mb = os.path.getsize(mp4_path) / (1024 * 1024)
+    print(f"  [MP4出力] {os.path.basename(mp4_path)} ({mp4_mb:.2f} MB, {out_size}x{out_size}, {VIDEO_FPS}fps)")
+
+    # note用 2パスパレット最適化GIF生成
+    gif_vf = (
+        f"fps={int(GIF_FPS)},"
+        f"scale={int(GIF_SIZE)}:{int(GIF_SIZE)}:flags=lanczos,"
+        f"split[s0][s1];"
+        f"[s0]palettegen=max_colors={int(GIF_MAX_COLORS)}:stats_mode=diff[p];"
+        f"[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle"
+    )
+    gif_cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", mp4_path,
+        "-vf", gif_vf,
+        "-loop", "0",
+        gif_path,
+    ]
+    res = subprocess.run(gif_cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"ffmpeg GIF変換に失敗しました (code={res.returncode}):\n{res.stderr}")
+
+    gif_mb = os.path.getsize(gif_path) / (1024 * 1024)
+    print(f"  [GIF出力] {os.path.basename(gif_path)} ({gif_mb:.2f} MB, {GIF_SIZE}x{GIF_SIZE}, {GIF_FPS}fps, note用)")
 
 
 def convert_pial_to_lps_poly(pial_path, ref_nib):
@@ -259,7 +747,7 @@ def pick_existing(subject_dir, candidates):
 
 
 def process_subject(subject_dir, output_dir):
-    print(f"=== STL生成開始: {subject_dir} ===")
+    print(f"=== STL・3Dメディア生成開始: {subject_dir} ===")
     os.makedirs(output_dir, exist_ok=True)
     parts_dir = os.path.join(output_dir, "parts")
     os.makedirs(parts_dir, exist_ok=True)
@@ -280,8 +768,8 @@ def process_subject(subject_dir, output_dir):
         "mri/cerebellum.CerebNet.nii.gz",
         "mri/cerebellum.CerebNet.mgz",
     ])
-    lh_pial_path = pick_existing(subject_dir, ["surf/lh.pial", "surf/lh.pial.T1"])
-    rh_pial_path = pick_existing(subject_dir, ["surf/rh.pial", "surf/rh.pial.T1"])
+    lh_pial_path = pick_existing(subject_dir, ["surf/lh.pial.T1", "surf/lh.pial"])
+    rh_pial_path = pick_existing(subject_dir, ["surf/rh.pial.T1", "surf/rh.pial"])
 
     if not t1_path or not aseg_path:
         raise FileNotFoundError(f"必須ファイルが見つかりません (T1={t1_path}, aseg={aseg_path})")
@@ -354,7 +842,7 @@ def process_subject(subject_dir, output_dir):
     # --------------------------------------------------------------------------
     # パートA：小脳＋脳幹（部位別マスク ＋ 薄い殻除去 ＋ CerebNet溝彫り）
     # --------------------------------------------------------------------------
-    print("  [1/3] 小脳＋脳幹（クリーニング＋CerebNet溝彫り）を処理中...")
+    print("  [1/5] 小脳＋脳幹（クリーニング＋CerebNet溝彫り）を処理中...")
     cb_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, [7, 8, 46, 47]).astype(np.uint8))
     cb_img.CopyInformation(t1_hi)
     bs_img = sitk.GetImageFromArray((aseg_hi_arr == 16).astype(np.uint8))
@@ -428,7 +916,7 @@ def process_subject(subject_dir, output_dir):
     # --------------------------------------------------------------------------
     # パートB：左右の海馬・扁桃体
     # --------------------------------------------------------------------------
-    print("  [2/3] 左右の海馬・扁桃体を処理中...")
+    print("  [2/5] 左右の海馬・扁桃体を処理中...")
     ha_polys = []
     for side, labels in [("L", [17, 18]), ("R", [53, 54])]:
         ha_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, labels).astype(np.uint8))
@@ -448,35 +936,63 @@ def process_subject(subject_dir, output_dir):
         write_stl(ha_poly, os.path.join(parts_dir, f"AutoBrain_Hippo_Amyg_{side}.stl"))
         ha_polys.append(ha_poly)
 
-    # 統合STL出力
-    appender = vtkAppendPolyData()
-    appender.AddInputData(cb_bs_poly)
-    for p in ha_polys:
-        appender.AddInputData(p)
-    appender.Update()
-    cleaner = vtkCleanPolyData()
-    cleaner.SetInputData(appender.GetOutput())
-    cleaner.Update()
-    write_stl(cleaner.GetOutput(), os.path.join(output_dir, "AutoBrain_ALL_Combined.stl"))
+    # 小脳＋脳幹＋海馬・扁桃体の統合STL出力
+    subcortical_poly = append_meshes([cb_bs_poly] + ha_polys)
+    write_stl(subcortical_poly, os.path.join(output_dir, "AutoBrain_ALL_Combined.stl"))
 
     # --------------------------------------------------------------------------
-    # パートC：大脳 lh.pial / rh.pial のSTL出力（完全同一LPS座標）
+    # パートC：大脳 lh.pial / rh.pial のSTL出力 ＋ 全脳統合STL出力
     # --------------------------------------------------------------------------
-    print("  [3/3] 大脳 lh.pial / rh.pial をSTL変換中...")
+    print("  [3/5] 大脳 lh.pial / rh.pial および全脳統合STLを処理中...")
+    whole_parts = [cb_bs_poly] + ha_polys
     for hemi, ppath in [("lh_pial.stl", lh_pial_path), ("rh_pial.stl", rh_pial_path)]:
         if ppath:
             pial_poly = convert_pial_to_lps_poly(ppath, t1_nib)
             write_stl(pial_poly, os.path.join(output_dir, hemi))
+            whole_parts.append(pial_poly)
         else:
             print(f"  [警告] {hemi} の元サーフェスが見つかりませんでした（スキップ）")
+
+    whole_poly = append_meshes(whole_parts)
+    if EXPORT_WHOLE_STL:
+        write_stl(whole_poly, os.path.join(output_dir, "WholeBrain_Combined.stl"))
+
+    # --------------------------------------------------------------------------
+    # パートD：PowerPoint用 軽量ライトグレーGLB出力
+    # --------------------------------------------------------------------------
+    if EXPORT_LIGHT_GLB:
+        print("  [4/5] パワポ用軽量GLB (WholeBrain_light.glb) を生成中...")
+        total_faces = sum(p.GetNumberOfCells() for p in whole_parts)
+        if total_faces > int(GLB_TARGET_FACES):
+            target_reduction = 1.0 - (float(GLB_TARGET_FACES) / float(total_faces))
+            light_parts = [decimate_part_for_glb(p, target_reduction) for p in whole_parts]
+            light_poly = append_meshes(light_parts)
+        else:
+            light_poly = whole_poly
+        write_glb(light_poly, os.path.join(output_dir, "WholeBrain_light.glb"))
+    else:
+        print("  [4/5] GLB出力スキップ (EXPORT_LIGHT_GLB=False)")
+
+    # --------------------------------------------------------------------------
+    # パートE：ライトグレー360度回転 MP4 ＆ note用GIF 生成
+    # --------------------------------------------------------------------------
+    if RENDER_SPIN_MEDIA:
+        print("  [5/5] 回転アニメーション (MP4 / note用GIF) を生成中...")
+        render_spin_media(
+            whole_poly,
+            os.path.join(output_dir, "brain_spin.mp4"),
+            os.path.join(output_dir, "brain_spin_note.gif"),
+        )
+    else:
+        print("  [5/5] 回転アニメーション生成スキップ (RENDER_SPIN_MEDIA=False)")
 
     print(f"=== 完了: {output_dir} ===\n")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="FastSurfer出力から3Dプリント用脳STLを自動生成")
+    parser = argparse.ArgumentParser(description="FastSurfer出力から3Dプリント用脳STL・軽量GLB・回転動画を自動生成")
     parser.add_argument("--subject_dir", required=True, help="FastSurfer症例出力ディレクトリ")
-    parser.add_argument("--output_dir", required=True, help="STL出力先ディレクトリ")
+    parser.add_argument("--output_dir", required=True, help="STL・メディア出力先ディレクトリ")
     args = parser.parse_args()
     process_subject(args.subject_dir, args.output_dir)
 

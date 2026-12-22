@@ -26,7 +26,8 @@ def is_3d_volume(path, min_slices=32):
 
 
 def convert_dicom_folder(dicom_dir, output_nifti):
-    os.makedirs(os.path.dirname(os.path.abspath(output_nifti)), exist_ok=True)
+    out_abs = os.path.abspath(output_nifti)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         cmd = [
@@ -77,8 +78,20 @@ def convert_dicom_folder(dicom_dir, output_nifti):
         else:
             selected = niftis[0]
 
-        shutil.move(selected, output_nifti)
-        print(f"  [DICOM変換] 完了 -> {os.path.basename(output_nifti)} ({get_shape_str(output_nifti)})")
+        # bind mount先での権限エラー＆中断時の破損ファイル残留を防ぐ原子的コピー
+        tmp_out = out_abs + ".part"
+        try:
+            shutil.copyfile(selected, tmp_out)
+            os.replace(tmp_out, out_abs)
+        except Exception:
+            if os.path.exists(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+            raise
+
+        print(f"  [DICOM変換] 完了 -> {os.path.basename(out_abs)} ({get_shape_str(out_abs)})")
 
 
 def main():

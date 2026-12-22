@@ -4,17 +4,20 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 REM === Settings ===
+REM To pin FastSurfer strictly, set FASTSURFER_IMAGE_CPU / GPU to a verified version tag
 set "USE_GPU=0"
 set "THREADS=4"
+set "FASTSURFER_IMAGE_CPU=deepmi/fastsurfer:cpu-v2.6.1"
+set "FASTSURFER_IMAGE_GPU=deepmi/fastsurfer:cu126-v2.6.1"
 set "STL_IMAGE=brain-stl-builder:latest"
 REM ================
 
 if "%USE_GPU%"=="1" (
-  set "FASTSURFER_IMAGE=deepmi/fastsurfer:latest"
+  set "FASTSURFER_IMAGE=%FASTSURFER_IMAGE_GPU%"
   set "GPU_FLAG=--gpus all"
   set "DEV_FLAG=auto"
 ) else (
-  set "FASTSURFER_IMAGE=deepmi/fastsurfer:cpu-latest"
+  set "FASTSURFER_IMAGE=%FASTSURFER_IMAGE_CPU%"
   set "GPU_FLAG="
   set "DEV_FLAG=cpu"
 )
@@ -38,7 +41,7 @@ if not exist "license.txt" (
   exit /b 1
 )
 
-echo === Checking/updating DICOM + STL container image ===
+echo === Checking/updating DICOM + STL/media container image ===
 docker build --platform linux/amd64 -t "%STL_IMAGE%" .
 if errorlevel 1 (
   echo [ERROR] Failed to build container.
@@ -95,7 +98,9 @@ for /d %%D in ("input\*") do (
       echo ============================================================
 
       call :IS_FS_COMPLETE "!SID!"
-      if "!FS_OK!"=="0" if not exist "work_nifti\!SID!.nii.gz" (
+      set "HAS_NIFTI=0"
+      if exist "work_nifti\!SID!.nii.gz" call :CHECK_NONEMPTY "work_nifti\!SID!.nii.gz" HAS_NIFTI
+      if "!FS_OK!"=="0" if "!HAS_NIFTI!"=="0" (
         docker run --rm --platform linux/amd64 ^
           -v "%CD%\input:/in_dicom:ro" ^
           -v "%CD%\work_nifti:/work_nifti" ^
@@ -130,7 +135,7 @@ for /d %%D in ("fastsurfer_out\*") do (
         set /a TOTAL+=1
         echo.
         echo ============================================================
-        echo  [FastSurfer Done] STL only: !SID! ^(fastsurfer_out\!SID!\^)
+        echo  [FastSurfer Done] STL/media only: !SID! ^(fastsurfer_out\!SID!\^)
         echo ============================================================
         call :RUN_STL_ONLY "!SID!"
         if errorlevel 1 (
@@ -179,7 +184,7 @@ exit /b 0
 
 :RUN_STL_ONLY
 set "S_SID=%~1"
-echo -^> Generating STL files ^(%S_SID%^)...
+echo -^> Generating STL / GLB / spin media ^(%S_SID%^)...
 docker run --rm --platform linux/amd64 ^
   -v "%CD%\fastsurfer_out:/fs_out:ro" ^
   -v "%CD%\output:/stl_out" ^
@@ -188,7 +193,7 @@ docker run --rm --platform linux/amd64 ^
   --subject_dir "/fs_out/%S_SID%" ^
   --output_dir "/stl_out/%S_SID%"
 if errorlevel 1 (
-  echo [ERROR] STL generation failed on %S_SID%.
+  echo [ERROR] STL/media generation failed on %S_SID%.
   exit /b 1
 )
 exit /b 0
@@ -200,7 +205,7 @@ set "C_FILE=%~3"
 
 call :IS_FS_COMPLETE "%C_SID%"
 if "!FS_OK!"=="1" (
-  echo -^> FastSurfer completed output found. Skipping to STL generation.
+  echo -^> FastSurfer completed output found. Skipping to STL/media generation.
 ) else (
   if exist "fastsurfer_out\%C_SID%\.fastsurfer_running" (
     echo -^> Incomplete previous run detected. Cleaning folder before retry...

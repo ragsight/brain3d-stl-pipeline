@@ -1,13 +1,15 @@
 # Brain 3D-Printable STL Auto Pipeline
 
-頭部単純MRI（3D T1WI）の **DICOMフォルダ** または **NIfTIファイル** を `input/` に入れるだけで、**FastSurfer による脳解析から 3Dプリント用STLデータの書き出しまでを全自動実行**するDockerパイプラインです。
+頭部単純MRI（3D T1WI）の **DICOMフォルダ** または **NIfTIファイル** を `input/` に入れるだけで、**FastSurfer による脳解析から 3Dプリント用STL・PowerPoint用軽量GLB・回転アニメーション（MP4 / note用GIF）の書き出しまでを全自動実行**するDockerパイプラインです。
 
-3D Slicer などのGUIソフトを手動操作する必要はありません。Mac / Windows のどちらでも同じ品質のSTLを出力できます。
+3D Slicer や Blender などのGUIソフトを手動操作する必要はありません。Mac / Windows のどちらでも同じ品質のモデルとアニメーションを出力できます。
 
-## 生成されるSTLデータの特徴
+## 生成されるデータの特徴
 
-1症例ごとに、座標系（LPS）が完全に一致した以下のSTLファイルが出力されます。そのまま3Dプリンター用スライサーソフトへまとめてドロップするだけでズレなく組み上がります。
+1症例ごとに `output/<症例名>/` へ以下が自動出力されます。STLファイルはすべて座標系（LPS）が完全に一致しているため、そのまま3Dプリンター用スライサーソフトへまとめてドロップするだけでズレなく組み上がります。
 
+### 3Dプリント・造形用STL
+* **`WholeBrain_Combined.stl`**：全脳統合モデル（左右大脳＋小脳＋脳幹＋左右海馬・扁桃体を1ファイルに統合）
 * **`lh_pial.stl` / `rh_pial.stl`**：左右大脳半球（脳溝が鮮明な pial サーフェス）
 * **`AutoBrain_ALL_Combined.stl`**：左右小脳（白質＋灰白質）＋脳幹＋左右海馬・扁桃体の統合モデル
   * 小脳・脳幹はバイナリマスクではなく **T1WIの連続的な濃淡値から直接等値面抽出（0.5 mmアップサンプリング）** するため、橋・延髄・小脳の立体感が鮮明に出ます。
@@ -15,11 +17,16 @@
   * 海馬・扁桃体は3Dプリント時の脱落を防ぐため、大脳内側壁にわずかに密着する微膨張（初期値 `0.3 mm`）を行っています。
 * **`parts/` フォルダ**：小脳＋脳幹のみ、左・右海馬扁桃体のみの個別STL（マルチカラー印刷や個別編集用）
 
+### プレゼン・SNS・記事共有用メディア（ライトグレー自動レンダリング）
+* **`brain_spin.mp4`**（PowerPoint・LINE用）：ライトグレー・白背景・脳溝陰影強調（SSAO）付きの360度水平回転動画（720×720 / 24 fps / 5秒ループ / H.264）
+* **`brain_spin_note.gif`**（note記事用）：noteの仕様に合わせて2パス最適化された軽量ループGIF（640×640 / 16 fps / 約1.5〜3.5 MB）
+* **`WholeBrain_light.glb`**（PowerPoint 3D埋め込み用）：約14万ポリゴンに軽量化したライトグレー質感付き glTF 2.0 バイナリ（Y-up・原点中央揃え済み）
+
 ---
 
 ## 動作環境・事前準備（初回のみ）
 
-必要なものは **Docker Desktop** と **FreeSurfer無料ライセンス** の2つだけです。
+必要なものは **Docker Desktop** と **FreeSurfer無料ライセンス** の2つだけです（実行環境は FastSurfer v2.6.1（CPU: cpu-v2.6.1 / GPU: cu126-v2.6.1）および互換バージョン固定済みのコンテナで構成されています）。
 
 ### 1. 本ツールのダウンロード
 
@@ -80,7 +87,7 @@ input/
    * ❌ 悪い例：`input/IM_0001.dcm ...`（`input/` 直下に `.dcm` を裸で置くと処理されません）
 2. **1フォルダにつき「3D T1WI の1シリーズのみ」を入れてください**
    * MPRAGE / TFE / FSPGR / BRAVO などの **等方性に近い3D T1WI（スライス厚 0.8〜1.2 mm 推奨）** のみを入れてください。
-   * 同じフォルダに T2WI・FLAIR・DWI などの別シリーズが混在している場合、誤解析を防ぐため自動停止します。
+   * 同じフォルダに T2WI・FLAIR・DWI などの別シリーズが混在している場合、誤解析を防ぐため自動停止します（2Dスカウト画像は自動除外されます）。
    * DICOMファイル拡張子が `.dcm` でない場合（拡張子なしのPACS出力ファイル等）でもそのまま変換できます。
 3. **フォルダ名・ファイル名は半角英数字と `_` のみにしてください**
    * 日本語やスペースを含めるとエラーの原因になります（例：`case_01`, `brain_2026`）。
@@ -95,31 +102,48 @@ input/
    * **Windows**：`run_win.bat` をダブルクリック
      * ※NVIDIA GPU 搭載のWindows PCで高速化したい場合は、`run_win.bat` をメモ帳で開き `set "USE_GPU=1"` に書き換えて保存してから実行してください。
 3. 初回のみ Docker イメージのダウンロード・ビルド（数分）が自動で走ります。
-4. 完了後、**`output/<症例名>/`** に以下のファイルが生成されます。
-   * `lh_pial.stl`
-   * `rh_pial.stl`
-   * `AutoBrain_ALL_Combined.stl`
+4. 完了後、**`output/<症例名>/`** に以下がすべて生成されます。
+   * `WholeBrain_Combined.stl`（全脳統合STL）
+   * `lh_pial.stl` / `rh_pial.stl`（左右大脳STL）
+   * `AutoBrain_ALL_Combined.stl`（小脳＋脳幹＋海馬・扁桃体STL）
    * `parts/`（部位別STL）
+   * `WholeBrain_light.glb`（PowerPoint 3D埋め込み用軽量GLB）
+   * `brain_spin.mp4`（PowerPoint・LINE用回転動画）
+   * `brain_spin_note.gif`（note記事用ループGIF）
 
 ### 所要時間の目安（1症例あたり）
-* **CPU環境（MacBook / 一般的なPC）**：FastSurfer 約40〜90分 ＋ STL生成 約30秒
-* **NVIDIA GPU環境（Windows + `USE_GPU=1`）**：FastSurfer 約20〜30分 ＋ STL生成 約30秒
+* **CPU環境（MacBook / 一般的なPC）**：FastSurfer 約40〜90分 ＋ STL・GLB・動画生成 約1〜2分
+* **NVIDIA GPU環境（Windows + `USE_GPU=1`）**：FastSurfer 約20〜30分 ＋ STL・GLB・動画生成 約1〜2分
 * ※複数症例を `input/` に入れておけば夜間などにまとめて連続処理できます。
 
 ---
 
-## 仕上がりの微調整・再生成（数十秒で再実行）
+## PowerPoint・note・LINE への貼り付け方
 
-一度 FastSurfer の解析が終わった症例（`fastsurfer_out/<症例名>/` が存在するもの）は、再実行時に **FastSurfer を自動でスキップし、STL生成だけ数十秒でやり直します。**
+| 貼り付け先 | 使用ファイル | 手順 |
+|---|---|---|
+| **PowerPoint（動画・推奨）** | `brain_spin.mp4` | スライドへドラッグ＆ドロップ →「再生」タブで **開始：自動** ＋ **停止するまで繰り返す** にチェック |
+| **PowerPoint（3D操作）** | `WholeBrain_light.glb` | 「挿入」→「3Dモデル」で読み込み →「アニメーション」タブで **ターンテーブル** を設定（発表中に手動回転も可能） |
+| **note** | `brain_spin_note.gif` | 記事編集画面の画像挿入からそのままアップロードするだけで自動ループ再生されます |
+| **LINE** | `brain_spin.mp4` | トーク画面へそのまま動画として送信（高画質・軽量でそのまま再生されます） |
 
-溝の深さやノイズ除去の強さを変えたい場合は、以下の手順で調整してください。
+---
+
+## 仕上がりの微調整・再生成（1〜2分で再実行）
+
+一度 FastSurfer の解析が終わった症例（`fastsurfer_out/<症例名>/` が存在するもの）は、再実行時に **FastSurfer を自動でスキップし、STL・GLB・動画生成だけやり直します。**
+
+見た目やノイズ除去の強さを変えたい場合は、以下の手順で調整してください。
 
 1. `generate_stls.py` 冒頭のパラメータを書き換えて保存します。
    * 硬膜・静脈洞のゴミがわずかに残る：`PREFER_BRAINMASK = True` にする、または `CLEAN_OPEN_MM` を `1.0` に上げる
    * 小脳の主要裂をもっとはっきり彫りたい：`GROOVE_STRENGTH` を `0.85〜0.92` に上げる
    * 大脳の表面をもっと滑らかにしたい：`PIAL_TAUBIN_ITERATIONS` を `10` に上げる
-   * STLのファイルサイズを軽くしたい：`DECIMATE_REDUCTION` を `0.3〜0.5` にする
-2. 再度 `run_mac.command` / `run_win.bat` を実行します（変更を検知してコンテナが数秒で自動更新され、調整済みのSTLが即座に出力されます）。
+   * 回転速度を変える（1周の秒数 ＝ `VIDEO_FRAMES ÷ VIDEO_FPS`）：ゆっくり（8秒/周）にするなら `VIDEO_FRAMES = 192`、速く（4秒/周）するなら `96`
+   * 見下ろし角度を変える：`VIDEO_ELEVATION_DEG` を調整（真横なら `0.0`、頭頂寄りなら `25.0`）
+   * 脳の色・背景色を変える：`BRAIN_COLOR_SRGB`（例：明るめ `(0.82, 0.84, 0.86)`）、`VIDEO_BG_COLOR`（例：濃灰 `(0.10, 0.11, 0.13)`）
+   * STLだけ高速に出したい：`RENDER_SPIN_MEDIA = False`（または `EXPORT_LIGHT_GLB = False`）にする
+2. 再度 `run_mac.command` / `run_win.bat` を実行します（変更を検知してコンテナが自動更新され、調整済みのデータが出力されます）。
 
 ---
 
@@ -131,7 +155,7 @@ input/
 | `フォルダ内に複数の3Dシリーズ/再構成画像が混在しています` | DICOMフォルダ内にT1WI以外のシリーズ（T2WI/FLAIR等）や別の再構成画像が入っています。3D T1WIの1シリーズのみ残して再実行してください。 |
 | FastSurferの途中で `Killed` / メモリ不足エラーになる | Docker Desktop のメモリ割り当て不足です。割り当てを 10〜12 GB 以上に増やし、必要ならランチャー内の `THREADS=2` に下げてください。 |
 | `input/` に置いたファイルが認識されない | DICOMファイルをサブフォルダに入れず直置きしていないか、ファイル名に全角文字・スペースが入っていないか確認してください。 |
-| 過去に解析済みのFastSurfer出力からSTLだけ作りたい | `fastsurfer_out/<症例名>/` に解析済みフォルダをそのまま置いてランチャーを実行してください（`input/` へのファイル配置は不要です）。 |
+| 過去に解析済みのFastSurfer出力からSTL・動画だけ作りたい | `fastsurfer_out/<症例名>/` に解析済みフォルダをそのまま置いてランチャーを実行してください（`input/` へのファイル配置は不要です）。 |
 
 ---
 
@@ -139,4 +163,4 @@ input/
 
 * 本ツールは教育・可視化・3D造形支援を目的としており、医療機器・診断用途ではありません。
 * 患者のDICOM/NIfTIデータおよび `license.txt` は `.gitignore` で除外設定していますが、リポジトリへコミット・公開する際は個人情報（PHI）が含まれないよう十分ご注意ください。
-* 本パイプラインは [FastSurfer](https://github.com/Deep-MI/FastSurfer)（Apache 2.0）および [dcm2niix](https://github.com/rordenlab/dcm2niix)（BSD）を利用しています。研究・発表等で利用する場合は各ツールのライセンスおよび引用規約に従ってください。
+* 本パイプラインは [FastSurfer](https://github.com/Deep-MI/FastSurfer)（Apache 2.0）、[dcm2niix](https://github.com/rordenlab/dcm2niix)（BSD）、[FFmpeg](https://ffmpeg.org/) を利用しています。研究・発表等で利用する場合は各ツールのライセンスおよび引用規約に従ってください。
