@@ -1,16 +1,16 @@
 # Brain 3D-Printable STL Auto Pipeline
 
-頭部単純MRI（3D T1WI）の **DICOMフォルダ** または **NIfTIファイル** を `input/` に入れるだけで、**FastSurfer による脳解析から 3Dプリント用STL・PowerPoint用軽量GLB・回転アニメーション（MP4 / note用GIF）の書き出しまでを全自動実行**するDockerパイプラインです。
+頭部単純MRI（3D T1WI）の **DICOMフォルダ** または **NIfTIファイル** を `input/` に入れるだけで、**FastSurfer による脳解析から 3Dプリント用STL・断面観察用2色STL（脳室くり抜き済み）・PowerPoint用軽量GLB・回転アニメーション（MP4 / note用GIF）の書き出しまでを全自動実行**するDockerパイプラインです。
 
 3D Slicer や Blender などのGUIソフトを手動操作する必要はありません。Mac / Windows のどちらでも同じ品質のモデルとアニメーションを出力できます。
 
 ## 生成されるデータの特徴
 
-1症例ごとに `output/<症例名>/` へ以下が自動出力されます。STLファイルはすべて座標系（LPS）が完全に一致しているため、そのまま3Dプリンター用スライサーソフトへまとめてドロップするだけでズレなく組み上がります。
+1症例ごとに `output/<症例名>/` へ以下が自動出力されます。STLファイルはすべて座標系（LPS）が完全に一致しているため、そのまま3Dプリンター用スライサーソフトへドロップするだけでズレなく組み上がります。
 
-### 3Dプリント・造形用STL
-* **`WholeBrain_Combined.stl`**（3Dプリント最推奨）：左右大脳・小脳・脳幹（大脳脚・視床下部含む）・左右海馬/扁桃体・脳梁を1ファイルに統合したモデル
-  * **下部（大脳脚・視床下部 `VentralDC`）** と **上部（脳梁 `Corpus Callosum`）** の2点アンカー構造により、脳幹〜大脳・左右大脳半球間が強固に接合されます。スライサーに1ファイル投入するだけで一体ソリッドとして印刷可能です。
+### 1. 外形3Dプリント・造形用STL
+* **`WholeBrain_Combined.stl`**（外形・単色プリント最推奨）：左右大脳・小脳・脳幹（大脳脚・視床下部含む）・左右海馬/扁桃体・脳梁を1ファイルに統合したモデル
+  * **下部（大脳脚・視床下部 `VentralDC`）** と **上部（脳梁 `Corpus Callosum`）** の2点アンカー構造により、脳幹〜大脳・左右大脳半球間が強固に接合されます。
 * **`lh_pial.stl` / `rh_pial.stl`**：左右大脳半球（脳溝が鮮明な pial サーフェス）
 * **`AutoBrain_ALL_Combined.stl`**：左右小脳（白質＋灰白質）＋脳幹（大脳脚・視床下部含む）＋左右海馬・扁桃体の統合モデル
   * 小脳・脳幹はバイナリマスクではなく **T1WIの連続的な濃淡値から直接等値面抽出（0.5 mmアップサンプリング）** するため、橋・延髄・小脳の立体感が鮮明に出ます。
@@ -18,7 +18,12 @@
   * 海馬・扁桃体は3Dプリント時の脱落を防ぐため、大脳内側壁に密着する微膨張（初期値 `0.5 mm`）を行っています。
 * **`parts/` フォルダ**：小脳＋脳幹、左・右海馬扁桃体、脳梁（`AutoBrain_CorpusCallosum.stl`）の個別STL（マルチカラー印刷や個別編集用）
 
-### プレゼン・SNS・記事共有用メディア（ライトグレー自動レンダリング）
+### 2. 断面観察・マルチカラー2色断面用STL（`cut_models/` フォルダ）
+スライサーの「カット」機能で好きな角度に切断するだけで、**拡大した側脳室下角の空洞・小脳萎縮・皮質形成異常（皮質肥厚・多小脳回・異所性灰白質など）**を断面で観察できる内部構造付きSTLです。
+* **`CutReady_GrayMatter.stl`** ＋ **`CutReady_WhiteMatter.stl`**（マルチカラー2色断面用）：灰白質（皮質・深部灰白質）と白質（大脳白質・小脳活樹・脳幹・脳梁）の2パーツ分離モデル（脳室くり抜き済み・T1連続信号併用）
+* **`CutReady_WholeBrain_HollowVentricles.stl`**（単色断面用）：脳室（側脳室・側脳室下角・第3/第4脳室）を空洞化した全脳統合モデル
+
+### 3. プレゼン・SNS・記事共有用メディア（ライトグレー自動レンダリング）
 * **`brain_spin.mp4`**（PowerPoint・LINE用）：ライトグレー・白背景・脳溝陰影強調（SSAO）付きの360度水平回転動画（720×720 / 24 fps / 5秒ループ / H.264）
 * **`brain_spin_note.gif`**（note記事用）：noteの仕様に合わせて2パス最適化された軽量ループGIF（640×640 / 16 fps / 約1.5〜3.5 MB）
 * **`WholeBrain_light.glb`**（PowerPoint 3D埋め込み用）：約14万ポリゴンに軽量化したライトグレー質感付き glTF 2.0 バイナリ（Y-up・原点中央揃え済み）
@@ -27,7 +32,7 @@
 
 ## 動作環境・事前準備（初回のみ）
 
-必要なものは **Docker Desktop** と **FreeSurfer無料ライセンス** の2つだけです（実行環境は FastSurfer v2.6.1（CPU: `cpu-v2.6.1` / GPU: `cu126-v2.6.1`）および互換バージョン固定済みのコンテナで構成されています）。
+必要なものは **Docker Desktop** と **FreeSurfer無料ライセンス** の2つだけです（実行環境は FastSurfer v2.6.1（CPU: `cpu-v2.6.1` / GPU: `cu126-v2.6.1`）および実機検証済みの固定バージョンPythonライブラリで構成されています）。
 
 ### 1. 本ツールのダウンロード
 
@@ -108,25 +113,36 @@ input/
    * `lh_pial.stl` / `rh_pial.stl`（左右大脳STL）
    * `AutoBrain_ALL_Combined.stl`（小脳＋脳幹＋海馬・扁桃体STL）
    * `parts/`（部位別STL：小脳脳幹・左右海馬扁桃体・脳梁）
+   * `cut_models/`（断面観察用STL：脳室くり抜き統合STL・灰白質/白質2パーツSTL）
    * `WholeBrain_light.glb`（PowerPoint 3D埋め込み用軽量GLB）
    * `brain_spin.mp4`（PowerPoint・LINE用回転動画）
    * `brain_spin_note.gif`（note記事用ループGIF）
 
 ### 所要時間の目安（1症例あたり）
-* **CPU環境（MacBook / 一般的なPC）**：FastSurfer 約40〜90分 ＋ STL・GLB・動画生成 約1〜2分
-* **NVIDIA GPU環境（Windows + `USE_GPU=1`）**：FastSurfer 約20〜30分 ＋ STL・GLB・動画生成 約1〜2分
+* **CPU環境（MacBook / 一般的なPC）**：FastSurfer 約40〜90分 ＋ STL・断面モデル・GLB・動画生成 約2〜3分
+* **NVIDIA GPU環境（Windows + `USE_GPU=1`）**：FastSurfer 約20〜30分 ＋ STL・断面モデル・GLB・動画生成 約2〜3分
 * ※複数症例を `input/` に入れておけば夜間などにまとめて連続処理できます。
 
 ---
 
 ## 3Dプリントの推奨ワークフロー
 
-* **単色で手軽に一発プリント（おすすめ）**
-  * **`WholeBrain_Combined.stl`** だけをスライサーへドロップします。
-  * 推奨設定：**壁ループ 3層 / ジャイロイドインフィル 12〜15% / ツリーサポート（ビルドプレートのみ）**。
-  * サポート痕を最小限にしたい場合は、スライサーの「カット」機能で正中矢状面または水平面に2分割し、ダボ付きで平面接地印刷→接着すると綺麗に仕上がります。
-* **マルチカラーで色分けプリント**
-  * `lh_pial.stl`・`rh_pial.stl`・`parts/AutoBrain_CorpusCallosum.stl`（大脳色）と `AutoBrain_ALL_Combined.stl`（小脳・脳幹色）を1つの複数パーツオブジェクトとして同時に読み込み、色分けして印刷します。
+### A. 外形モデルを単色で一発プリント（最手軽）
+* **`WholeBrain_Combined.stl`** だけをスライサーへドロップします。
+* 推奨設定：**壁ループ 3層 / ジャイロイドインフィル 12〜15% / ツリーサポート（ビルドプレートのみ）**。
+
+### B. マルチカラーで「2色断面（灰白質＋白質＋脳室空洞）」をプリント
+1. `output/<症例名>/cut_models/` から **`CutReady_GrayMatter.stl`** と **`CutReady_WhiteMatter.stl`** の**2ファイルだけ**を選択し、スライサーへ同時にドラッグ＆ドロップします。
+   * ⚠️ `CutReady_WholeBrain_HollowVentricles.stl` は同じ空間を重複して占める単色用モデルのため、**同時にドロップしないでください**。
+2. **「複数パーツを含む1つのオブジェクトとして読み込みますか？」** の確認ダイアログで **「はい（Yes）」** を選びます。
+3. 灰白質（例：ライトグレー／ベージュ系）と白質（例：ホワイト／アイボリー系）に別々のフィラメントを割り当てます。
+4. スライサーの **「カット（Cut）」** ツールで好きな角度（上小脳脚や側脳室下角を通る斜断面など）に切断し、**「切断面を下にして配置」** を選んで印刷します（観察したい断面がビルドプレートに完全接地し、サポート痕ゼロで綺麗に仕上がります）。
+
+### C. 単色で「脳室空洞の断面」をプリント
+* `cut_models/CutReady_WholeBrain_HollowVentricles.stl` **1ファイルだけ**をスライサーへドロップし、カットツールで好きな角度に切断して印刷します。
+
+### D. 外形を部位別カラー（大脳／小脳・脳幹）で色分けプリント
+* `lh_pial.stl`・`rh_pial.stl`・`parts/AutoBrain_CorpusCallosum.stl`（大脳色）と `AutoBrain_ALL_Combined.stl`（小脳・脳幹色）を1つの複数パーツオブジェクトとして同時に読み込み、色分けして印刷します。
 
 ---
 
@@ -141,21 +157,21 @@ input/
 
 ---
 
-## 仕上がりの微調整・再生成（1〜2分で再実行）
+## 仕上がりの微調整・再生成（1〜3分で再実行）
 
-一度 FastSurfer の解析が終わった症例（`fastsurfer_out/<症例名>/` が存在するもの）は、再実行時に **FastSurfer を自動でスキップし、STL・GLB・動画生成だけやり直します。**
+一度 FastSurfer の解析が終わった症例（`fastsurfer_out/<症例名>/` が存在するもの）は、再実行時に **FastSurfer を自動でスキップし、STL・断面モデル・GLB・動画生成だけやり直します。**
 
 見た目やノイズ除去の強さを変えたい場合は、以下の手順で調整してください。
 
 1. `generate_stls.py` 冒頭のパラメータを書き換えて保存します。
-   * 脳幹〜大脳接合や脳梁ロックをOFFにしたい：`JOIN_VENTRAL_DC = False` / `ADD_CORPUS_CALLOSUM_JOINT = False`
-   * 硬膜・静脈洞のゴミがわずかに残る：`PREFER_BRAINMASK = True` にする、または `CLEAN_OPEN_MM` を `1.0` に上げる
-   * 小脳の主要裂をもっとはっきり彫りたい：`GROOVE_STRENGTH` を `0.85〜0.92` に上げる
-   * 大脳の表面をもっと滑らかにしたい：`PIAL_TAUBIN_ITERATIONS` を `10` に上げる
-   * 回転速度を変える（1周の秒数 ＝ `VIDEO_FRAMES ÷ VIDEO_FPS`）：ゆっくり（8秒/周）にするなら `VIDEO_FRAMES = 192`、速く（4秒/周）するなら `96`
-   * 見下ろし角度を変える：`VIDEO_ELEVATION_DEG` を調整（真横なら `0.0`、頭頂寄りなら `25.0`）
-   * 脳の色・背景色を変える：`BRAIN_COLOR_SRGB`（例：明るめ `(0.82, 0.84, 0.86)`）、`VIDEO_BG_COLOR`（例：濃灰 `(0.10, 0.11, 0.13)`）
-   * STLだけ高速に出したい：`RENDER_SPIN_MEDIA = False`（または `EXPORT_LIGHT_GLB = False`）にする
+   * **断面モデルの灰白質／白質バランス調整**：大脳皮質を厚めにするなら `CUT_GM_WM_RATIO` を `0.56〜0.60` に上げる、小脳活樹（白質）を強調するなら `CUT_CB_GM_WM_RATIO` を `0.42〜0.46` に下げる
+   * **断面モデルのメモリ節約**：RAM 8GB環境などで重い場合は `CUT_MODEL_SPACING = 0.6` にする（不要なら `EXPORT_CUT_MODELS = False`）
+   * **脳幹〜大脳接合・脳梁ロックの切替**：`JOIN_VENTRAL_DC = False` / `ADD_CORPUS_CALLOSUM_JOINT = False`
+   * **硬膜・静脈洞のゴミ除去強化**：`PREFER_BRAINMASK = True` にする、または `CLEAN_OPEN_MM` を `1.0` に上げる
+   * **小脳の主要裂を強調**：`GROOVE_STRENGTH` を `0.85〜0.92` に上げる
+   * **大脳表面の平滑化**：`PIAL_TAUBIN_ITERATIONS` を `10` に上げる
+   * **回転速度・角度・色**：1周の秒数 ＝ `VIDEO_FRAMES ÷ VIDEO_FPS`（ゆっくり8秒/周なら `VIDEO_FRAMES = 192`）、見下ろし角度は `VIDEO_ELEVATION_DEG`、色は `BRAIN_COLOR_SRGB`・`VIDEO_BG_COLOR`
+   * **STL・断面モデルだけ高速に作り直したい**：`EXPORT_LIGHT_GLB = False` および `RENDER_SPIN_MEDIA = False` にする
 2. 再度 `run_mac.command` / `run_win.bat` を実行します（変更を検知してコンテナが自動更新され、調整済みのデータが出力されます）。
 
 ---
@@ -168,7 +184,7 @@ input/
 | `フォルダ内に複数の3Dシリーズ/再構成画像が混在しています` | DICOMフォルダ内にT1WI以外のシリーズ（T2WI/FLAIR等）や別の再構成画像が入っています。3D T1WIの1シリーズのみ残して再実行してください。 |
 | FastSurferの途中で `Killed` / メモリ不足エラーになる | Docker Desktop のメモリ割り当て不足です。割り当てを 10〜12 GB 以上に増やし、必要ならランチャー内の `THREADS=2` に下げてください。 |
 | `input/` に置いたファイルが認識されない | DICOMファイルをサブフォルダに入れず直置きしていないか、ファイル名に全角文字・スペースが入っていないか確認してください。 |
-| 過去に解析済みのFastSurfer出力からSTL・動画だけ作りたい | `fastsurfer_out/<症例名>/` に解析済みフォルダをそのまま置いてランチャーを実行してください（`input/` へのファイル配置は不要です）。 |
+| 過去に解析済みのFastSurfer出力から断面2色STLや動画だけ作りたい | `fastsurfer_out/<症例名>/` に解析済みフォルダをそのまま置いてランチャーを実行してください（`input/` へのファイル配置は不要です）。※出力済みSTLしか残っていない場合は内部構造を再構築できないため、元MRIから再実行してください。 |
 
 ---
 

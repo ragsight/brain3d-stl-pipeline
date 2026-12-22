@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import gc
 import json
 import os
 import struct
@@ -15,7 +16,7 @@ import nibabel as nib
 import SimpleITK as sitk
 
 import vtkmodules.vtkRenderingOpenGL2  # noqa: F401  (OpenGL2オブジェクトファクトリ登録に必須)
-from vtkmodules.vtkCommonCore import vtkPoints, VTK_FLOAT
+from vtkmodules.vtkCommonCore import vtkPoints, VTK_FLOAT, VTK_UNSIGNED_CHAR
 from vtkmodules.vtkCommonDataModel import vtkImageData, vtkPolyData, vtkCellArray
 from vtkmodules.vtkCommonMath import vtkMatrix4x4
 from vtkmodules.vtkCommonTransforms import vtkTransform
@@ -33,6 +34,7 @@ from vtkmodules.vtkFiltersCore import (
 )
 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
 from vtkmodules.vtkFiltersModeling import vtkFillHolesFilter
+from vtkmodules.vtkImagingStencil import vtkImageStencil, vtkPolyDataToImageStencil
 from vtkmodules.vtkIOGeometry import vtkSTLWriter
 from vtkmodules.vtkRenderingCore import (
     vtkActor,
@@ -50,16 +52,16 @@ from vtkmodules.util import numpy_support
 # ==============================================================================
 # 小脳・脳幹（T1連続値抽出）
 PREFER_BRAINMASK = False      # True: brainmask.mgzを優先（硬膜をより強く除去） / False: T1.mgz優先
-UPSAMPLE_SPACING = 0.5        # アップサンプリング解像度 [mm]
+UPSAMPLE_SPACING = 0.5        # 小脳・脳幹アップサンプリング解像度 [mm]
 CEREB_DILATE_MM = 0.3         # 小脳マスクの外側膨張量 [mm]
 BRAINSTEM_DILATE_MM = 1.2     # 脳幹マスクの外側膨張量 [mm]
 THRESHOLD = None              # Noneで自動算出
 
 # 3Dプリント強度向上のための解剖学的ジョイント（推奨: どちらもTrue）
-JOIN_VENTRAL_DC = True        # True: 脳幹に大脳脚上部・視床下部(28,60)を含め大脳底面へ強固に接合
+JOIN_VENTRAL_DC = True            # True: 脳幹に大脳脚上部・視床下部(28,60)を含め大脳底面へ強固に接合
 ADD_CORPUS_CALLOSUM_JOINT = True  # True: 脳梁(251-255)を抽出し左右大脳半球を上側でもロック
-CC_EXPAND_MM = 0.6            # 脳梁の左右大脳内側壁への食い込み膨張量 [mm]（0.4〜0.8推奨）
-CC_SMOOTH_SIGMA = 0.6         # 脳梁の表面平滑化 [mm]
+CC_EXPAND_MM = 0.6                # 脳梁の左右大脳内側壁への食い込み膨張量 [mm]（0.4〜0.8推奨）
+CC_SMOOTH_SIGMA = 0.6             # 脳梁の表面平滑化 [mm]
 
 # 辺縁の薄い殻・浮遊ゴミの自動除去
 CLEAN_OPEN_MM = 0.8           # 薄い膜・細いブリッジを切断する収縮量 [mm]
@@ -80,6 +82,18 @@ TAUBIN_ITERATIONS = 15        # 小脳・脳幹用
 TAUBIN_PASSBAND = 0.1
 PIAL_TAUBIN_ITERATIONS = 5    # 大脳 lh.pial / rh.pial 用の軽いスムージング（0で無加工）
 DECIMATE_REDUCTION = 0.0      # STL自体のポリゴン削減率（0.0=削減なし）
+
+# ------------------------------------------------------------------------------
+# 【断面観察・マルチカラー2色断面用STL】cut_models/ へ出力
+# ------------------------------------------------------------------------------
+EXPORT_CUT_MODELS = True          # True: ①脳室くり抜き統合STL ＋ ②灰白質/白質2パーツSTLを出力
+CUT_MODEL_SPACING = 0.5           # 断面モデルの内部解像度 [mm]（0.5推奨。省メモリ優先なら0.6）
+CUT_USE_T1_REFINEMENT = True      # True: T1連続信号を併用し、拡大下角や皮質形成異常を原画像忠実に反映
+CUT_GM_WM_RATIO = 0.52            # 大脳GM/WM境界のT1比率（小さいほど白質広め、大きいほど皮質厚め: 0.45〜0.58）
+CUT_CB_GM_WM_RATIO = 0.50         # 小脳活樹（白質）のT1比率（0.45〜0.55推奨）
+CUT_VENTRICLE_EXPAND_MM = 1.5     # 拡大脳室壁をT1信号で追跡・精密化する最大探索範囲 [mm]
+CUT_CORTEX_PROTECT_MM = 0.8       # 脳表に白質が透けて出ないよう保護する最外層厚 [mm]
+CUT_TAUBIN_ITERATIONS = 8         # 断面モデルの軽い非収縮スムージング回数
 
 # ------------------------------------------------------------------------------
 # 【拡張出力】全脳統合STL / パワポ用軽量GLB / 回転MP4・note用GIF
@@ -148,6 +162,16 @@ def resample_to_ref(img, ref_img, interp=sitk.sitkNearestNeighbor, pixel_type=si
     return sitk.Resample(img, ref_img, sitk.Transform(), interp, 0, pixel_type)
 
 
+def get_voxel_to_lps_matrix(sitk_img):
+    spacing = np.array(sitk_img.GetSpacing(), dtype=np.float64)
+    origin = np.array(sitk_img.GetOrigin(), dtype=np.float64)
+    direction = np.array(sitk_img.GetDirection(), dtype=np.float64).reshape(3, 3)
+    mat = np.eye(4, dtype=np.float64)
+    mat[:3, :3] = direction @ np.diag(spacing)
+    mat[:3, 3] = origin
+    return mat
+
+
 def extract_isosurface_lps(sitk_img, threshold):
     """SimpleITK画像（LPS）から等値面を抽出し、厳密なLPS物理座標メッシュを返す"""
     arr = np.ascontiguousarray(sitk.GetArrayFromImage(sitk_img), dtype=np.float32)  # (nz, ny, nx)
@@ -166,15 +190,7 @@ def extract_isosurface_lps(sitk_img, threshold):
     iso.ComputeNormalsOff()
     iso.Update()
 
-    # ボクセルindex (i, j, k) -> LPS物理座標への4x4変換行列
-    spacing = np.array(sitk_img.GetSpacing(), dtype=np.float64)
-    origin = np.array(sitk_img.GetOrigin(), dtype=np.float64)
-    direction = np.array(sitk_img.GetDirection(), dtype=np.float64).reshape(3, 3)
-
-    mat = np.eye(4, dtype=np.float64)
-    mat[:3, :3] = direction @ np.diag(spacing)
-    mat[:3, 3] = origin
-
+    mat = get_voxel_to_lps_matrix(sitk_img)
     vtk_mat = vtkMatrix4x4()
     for r in range(4):
         for c in range(4):
@@ -199,6 +215,62 @@ def extract_isosurface_lps(sitk_img, threshold):
         poly = rev.GetOutput()
 
     return poly
+
+
+def rasterize_poly_to_mask(poly, ref_sitk_img):
+    """
+    閉曲面vtkPolyData（LPS物理座標）をref_sitk_imgのボクセルグリッドへ厳密にラスタライズする。
+    斜め撮像（Direction回転）がある場合でも、逆アフィン変換でボクセル空間へ写像するため誤差0mmで一致。
+    """
+    nx, ny, nz = ref_sitk_img.GetSize()
+    mat = get_voxel_to_lps_matrix(ref_sitk_img)
+    inv_mat = np.linalg.inv(mat)
+
+    vtk_inv = vtkMatrix4x4()
+    for r in range(4):
+        for c in range(4):
+            vtk_inv.SetElement(r, c, float(inv_mat[r, c]))
+
+    tf = vtkTransform()
+    tf.SetMatrix(vtk_inv)
+
+    tri = vtkTriangleFilter()
+    tri.SetInputData(poly)
+    tri.PassLinesOff()
+    tri.PassVertsOff()
+    tri.Update()
+
+    tf_filter = vtkTransformPolyDataFilter()
+    tf_filter.SetInputData(tri.GetOutput())
+    tf_filter.SetTransform(tf)
+    tf_filter.Update()
+
+    pol2stenc = vtkPolyDataToImageStencil()
+    pol2stenc.SetInputData(tf_filter.GetOutput())
+    pol2stenc.SetOutputOrigin(0.0, 0.0, 0.0)
+    pol2stenc.SetOutputSpacing(1.0, 1.0, 1.0)
+    pol2stenc.SetOutputWholeExtent(0, nx - 1, 0, ny - 1, 0, nz - 1)
+    pol2stenc.Update()
+
+    white_img = vtkImageData()
+    white_img.SetSpacing(1.0, 1.0, 1.0)
+    white_img.SetOrigin(0.0, 0.0, 0.0)
+    white_img.SetExtent(0, nx - 1, 0, ny - 1, 0, nz - 1)
+    white_img.AllocateScalars(VTK_UNSIGNED_CHAR, 1)
+    white_arr = numpy_support.vtk_to_numpy(white_img.GetPointData().GetScalars())
+    white_arr[:] = 1
+
+    imgstenc = vtkImageStencil()
+    imgstenc.SetInputData(white_img)
+    imgstenc.SetStencilConnection(pol2stenc.GetOutputPort())
+    imgstenc.ReverseStencilOff()
+    imgstenc.SetBackgroundValue(0)
+    imgstenc.Update()
+
+    out_arr = numpy_support.vtk_to_numpy(
+        imgstenc.GetOutput().GetPointData().GetScalars()
+    ).reshape(nz, ny, nx)
+    return (out_arr > 0)
 
 
 def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate=0.0, fill_holes=True):
@@ -256,6 +328,79 @@ def polish_mesh(poly, keep_largest=True, taubin_iter=15, pass_band=0.1, decimate
     normals.ConsistencyOn()
     normals.SplittingOff()
     normals.AutoOrientNormalsOn()
+    normals.ComputePointNormalsOn()
+    normals.ComputeCellNormalsOff()
+    normals.Update()
+    return normals.GetOutput()
+
+
+def polish_cut_mesh(poly, taubin_iter=8, pass_band=0.1, decimate=0.0):
+    """
+    内部空洞（脳室）や多重シェルを含む断面カット用メッシュの仕上げ。
+    - keep_largest を使わない（脳室の内殻や深部灰白質を消さないため）
+    - AutoOrientNormals を使わない（脳室の内殻が外向きに反転して塗り潰されるのを防ぐため）
+    - 全三角形の符号付き体積総和（発散定理）により「外殻=外向き・内殻=内向き」を数学的に保証する
+    """
+    if poly is None or poly.GetNumberOfCells() == 0:
+        raise RuntimeError("カット用メッシュが空です。")
+
+    cleaner = vtkCleanPolyData()
+    cleaner.SetInputData(poly)
+    cleaner.Update()
+    poly = cleaner.GetOutput()
+
+    if taubin_iter > 0:
+        smoother = vtkWindowedSincPolyDataFilter()
+        smoother.SetInputData(poly)
+        smoother.SetNumberOfIterations(int(taubin_iter))
+        smoother.SetPassBand(float(pass_band))
+        smoother.BoundarySmoothingOff()
+        smoother.FeatureEdgeSmoothingOff()
+        smoother.NonManifoldSmoothingOn()
+        smoother.NormalizeCoordinatesOn()
+        smoother.Update()
+        poly = smoother.GetOutput()
+
+    tri = vtkTriangleFilter()
+    tri.SetInputData(poly)
+    tri.PassLinesOff()
+    tri.PassVertsOff()
+    tri.Update()
+    poly = tri.GetOutput()
+
+    if decimate > 0.0:
+        dec = vtkDecimatePro()
+        dec.SetInputData(poly)
+        dec.SetTargetReduction(float(decimate))
+        dec.PreserveTopologyOn()
+        dec.Update()
+        poly = dec.GetOutput()
+
+    # 発散定理による全体の正味符号付き体積チェック（外殻>0、内殻<0 → 合計が必ず正になる向きへ統一）
+    pts = numpy_support.vtk_to_numpy(poly.GetPoints().GetData()).astype(np.float64)
+    polys_vtk = poly.GetPolys()
+    conn = numpy_support.vtk_to_numpy(polys_vtk.GetConnectivityArray())
+    offs = numpy_support.vtk_to_numpy(polys_vtk.GetOffsetsArray())
+    if len(conn) > 0 and np.all(np.diff(offs) == 3):
+        tris = conn.reshape(-1, 3)
+        p = pts - pts.mean(axis=0)
+        v0 = p[tris[:, 0]]
+        v1 = p[tris[:, 1]]
+        v2 = p[tris[:, 2]]
+        signed_vol = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+        if signed_vol < 0.0:
+            rev = vtkReverseSense()
+            rev.SetInputData(poly)
+            rev.ReverseCellsOn()
+            rev.ReverseNormalsOff()
+            rev.Update()
+            poly = rev.GetOutput()
+
+    normals = vtkPolyDataNormals()
+    normals.SetInputData(poly)
+    normals.ConsistencyOff()
+    normals.AutoOrientNormalsOff()
+    normals.SplittingOff()
     normals.ComputePointNormalsOn()
     normals.ComputeCellNormalsOff()
     normals.Update()
@@ -369,6 +514,264 @@ def build_corpus_callosum_mesh(subject_dir, ref_t1_img, fallback_aseg_img, fallb
     )
     print(f"  -> 脳梁ジョイントを生成しました (参照: {cc_source_rel}, 膨張: +{CC_EXPAND_MM}mm)")
     return cc_poly
+
+
+def remove_small_components(mask_bool, min_voxels):
+    if min_voxels <= 1 or not np.any(mask_bool):
+        return mask_bool
+    img = sitk.GetImageFromArray(mask_bool.astype(np.uint8))
+    cc = sitk.ConnectedComponent(img)
+    relabeled = sitk.RelabelComponent(cc, int(min_voxels))
+    return sitk.GetArrayFromImage(relabeled) > 0
+
+
+def build_cut_ready_models(
+    t1_img,
+    aseg_img,
+    whole_parts,
+    cc_poly,
+    cut_dir,
+):
+    """
+    追加解析なしで以下3つの断面カット用STLを cut_models/ へ自動出力する：
+      1) CutReady_WholeBrain_HollowVentricles.stl  (単色カット用：脳室くり抜き済み全脳統合)
+      2) CutReady_GrayMatter.stl                   (2色断面マルチカラー用：灰白質・脳室くり抜き済み)
+      3) CutReady_WhiteMatter.stl                  (2色断面マルチカラー用：白質＋脳幹＋脳梁・脳室くり抜き済み)
+    """
+    os.makedirs(cut_dir, exist_ok=True)
+    if not whole_parts:
+        print("  -> [警告] カットモデル用の元メッシュがありません（スキップ）。")
+        return
+
+    # 1. 全パーツを包含するバウンディングボックスを算出し、T1/asegを安全クロップ
+    aseg_full = sitk.GetArrayFromImage(aseg_img)
+    brain_nonzero = aseg_full > 0
+    if not np.any(brain_nonzero):
+        raise RuntimeError("カットモデル用の脳領域ラベルが見つかりません。")
+
+    coords = np.argwhere(brain_nonzero)
+    pad = 6
+    z0, y0, x0 = np.maximum(coords.min(axis=0) - pad, 0)
+    z1, y1, x1 = np.minimum(coords.max(axis=0) + pad + 1, aseg_full.shape)
+    roi_index = [int(x0), int(y0), int(z0)]
+    roi_size = [int(x1 - x0), int(y1 - y0), int(z1 - z0)]
+
+    t1_crop = sitk.RegionOfInterest(t1_img, size=roi_size, index=roi_index)
+    aseg_crop = sitk.RegionOfInterest(aseg_img, size=roi_size, index=roi_index)
+
+    # 2. 症例ごとのT1輝度基準値を計測（大脳白質・大脳皮質・小脳白質・小脳皮質・脳室CSF）
+    t1_c = sitk.GetArrayFromImage(t1_crop)
+    as_c = sitk.GetArrayFromImage(aseg_crop)
+
+    wm_vals = t1_c[np.isin(as_c, [2, 41])]
+    ctx_mask_c = np.isin(as_c, [3, 42]) | ((as_c >= 1000) & (as_c < 3000))
+    gm_vals = t1_c[ctx_mask_c]
+    vent_vals = t1_c[np.isin(as_c, [4, 5, 14, 15, 43, 44])]
+    cb_wm_vals = t1_c[np.isin(as_c, [7, 46])]
+    cb_gm_vals = t1_c[np.isin(as_c, [8, 47])]
+
+    wm_med = float(np.median(wm_vals)) if len(wm_vals) > 50 else 108.0
+    gm_med = float(np.median(gm_vals)) if len(gm_vals) > 50 else wm_med * 0.70
+    csf_med = float(np.median(vent_vals)) if len(vent_vals) > 50 else gm_med * 0.30
+    cb_wm_med = float(np.median(cb_wm_vals)) if len(cb_wm_vals) > 50 else wm_med * 0.95
+    cb_gm_med = float(np.median(cb_gm_vals)) if len(cb_gm_vals) > 50 else gm_med
+
+    gm_wm_thresh = gm_med + float(CUT_GM_WM_RATIO) * (wm_med - gm_med)
+    cb_gm_wm_thresh = cb_gm_med + float(CUT_CB_GM_WM_RATIO) * (cb_wm_med - cb_gm_med)
+    csf_thresh = csf_med + 0.42 * (gm_med - csf_med)
+    pnh_protect_thresh = csf_med + 0.72 * (gm_med - csf_med)
+
+    print(
+        f"  -> 断面T1基準: CSF={csf_med:.1f}, GM={gm_med:.1f}, WM={wm_med:.1f} | "
+        f"しきい値: CSF<{csf_thresh:.1f}, 大脳WM>={gm_wm_thresh:.1f}, 小脳WM>={cb_gm_wm_thresh:.1f}"
+    )
+
+    del t1_c, as_c, ctx_mask_c, aseg_full, brain_nonzero
+
+    # 3. 高解像度（0.5mm等方性）へリサンプリング
+    orig_size = t1_crop.GetSize()
+    orig_spacing = t1_crop.GetSpacing()
+    new_spacing = [float(CUT_MODEL_SPACING)] * 3
+    new_size = [max(4, int(round(osz * osp / nsp))) for osz, osp, nsp in zip(orig_size, orig_spacing, new_spacing)]
+    print(f"  -> 断面ボリューム構築中 ({new_size[0]}x{new_size[1]}x{new_size[2]}, {CUT_MODEL_SPACING}mm)...")
+
+    t1_hi = sitk.Resample(
+        t1_crop, new_size, sitk.Transform(), sitk.sitkBSpline,
+        t1_crop.GetOrigin(), new_spacing, t1_crop.GetDirection(), 0.0, sitk.sitkFloat32
+    )
+    aseg_hi = sitk.Resample(
+        aseg_crop, new_size, sitk.Transform(), sitk.sitkNearestNeighbor,
+        t1_crop.GetOrigin(), new_spacing, t1_crop.GetDirection(), 0, sitk.sitkInt32
+    )
+    t1_arr = np.clip(sitk.GetArrayFromImage(t1_hi), 0.0, None)
+    aseg_arr = sitk.GetArrayFromImage(aseg_hi)
+    del t1_crop, aseg_crop, aseg_hi
+
+    # 4. 全脳外形メッシュをパーツごとに個別ラスタライズして論理和統合（重なり部の偶数パリティ穴あき防止）
+    whole_mask = np.zeros(t1_arr.shape, dtype=bool)
+    cc_mask = np.zeros(t1_arr.shape, dtype=bool)
+    for part in whole_parts:
+        pm = rasterize_poly_to_mask(part, t1_hi)
+        whole_mask |= pm
+        if cc_poly is not None and part is cc_poly:
+            cc_mask = pm
+
+    # 5. 脳室空洞の生成（側脳室・側脳室下角・第3/第4脳室・脈絡叢 ＋ T1信号精密化）
+    vent_core_ids = [4, 5, 14, 15, 43, 44, 72]
+    choroid_ids = [31, 63]
+    is_choroid = np.isin(aseg_arr, choroid_ids)
+    vent_base = np.isin(aseg_arr, vent_core_ids) | is_choroid
+
+    if CUT_USE_T1_REFINEMENT and np.any(vent_base):
+        vb_img = sitk.GetImageFromArray(vent_base.astype(np.uint8))
+        vb_img.CopyInformation(t1_hi)
+        dist_v = sitk.GetArrayFromImage(
+            sitk.SignedMaurerDistanceMap(vb_img, insideIsPositive=True, squaredDistance=False, useImageSpacing=True)
+        )
+        del vb_img
+
+        # 5a. 拡大した側脳室下角などの取りこぼしをT1低信号で補完（脳室本体と連結する成分のみ採用）
+        vent_near = (dist_v >= -float(CUT_VENTRICLE_EXPAND_MM)) & whole_mask
+        vent_cand = vent_base | (vent_near & (t1_arr < csf_thresh))
+        cc_v = sitk.GetArrayFromImage(sitk.ConnectedComponent(sitk.GetImageFromArray(vent_cand.astype(np.uint8))))
+        keep_ids = np.unique(cc_v[vent_base])
+        keep_ids = keep_ids[keep_ids > 0]
+        vent_cavity = np.isin(cc_v, keep_ids)
+        del cc_v, vent_cand, vent_near
+
+        # 5b. 脳室壁に突出した明確な灰白質病変（PNH等）を脳室削りから保護（脈絡叢は除く）
+        pnh_wall = (dist_v > 0.0) & (dist_v <= 1.5) & (~is_choroid) & (t1_arr >= pnh_protect_thresh)
+        vent_cavity = vent_cavity & (~pnh_wall)
+        del dist_v, pnh_wall
+    else:
+        vent_cavity = vent_base
+
+    del vent_base, is_choroid
+
+    # 6. 脳室くり抜き済み実質マスクのクリーンアップ（外周1層ゼロ保証で100%閉曲面化）
+    solid_brain = whole_mask & (~vent_cavity)
+    solid_brain[[0, -1], :, :] = False
+    solid_brain[:, [0, -1], :] = False
+    solid_brain[:, :, [0, -1]] = False
+
+    # 外側の浮遊ゴミ除去（最大実質塊のみ残す）
+    sb_cc = sitk.RelabelComponent(sitk.ConnectedComponent(sitk.GetImageFromArray(solid_brain.astype(np.uint8))))
+    solid_brain = (sitk.GetArrayFromImage(sb_cc) == 1)
+    del sb_cc
+
+    # 内部の極小ピンホール（15 mm^3 未満）だけ埋め、脳室空洞は維持
+    vox_vol = float(CUT_MODEL_SPACING) ** 3
+    min_cavity_vox = max(20, int(round(15.0 / vox_vol)))
+    bg_clean = remove_small_components(~solid_brain, min_cavity_vox)
+    solid_brain = ~bg_clean
+    solid_brain[[0, -1], :, :] = False
+    solid_brain[:, [0, -1], :] = False
+    solid_brain[:, :, [0, -1]] = False
+    del bg_clean, vent_cavity
+
+    # 7. 灰白質(GM) / 白質(WM) の排他分類（T1信号併用）
+    # 7a. 脳表保護帯（外表面から CUT_CORTEX_PROTECT_MM 以内は皮質を保護し白質の透けを防止）
+    wm_img_tmp = sitk.GetImageFromArray(whole_mask.astype(np.uint8))
+    wm_img_tmp.CopyInformation(t1_hi)
+    dist_outer = sitk.GetArrayFromImage(
+        sitk.SignedMaurerDistanceMap(wm_img_tmp, insideIsPositive=True, squaredDistance=False, useImageSpacing=True)
+    )
+    outer_shell = (dist_outer > 0.0) & (dist_outer <= float(CUT_CORTEX_PROTECT_MM))
+    del wm_img_tmp, dist_outer, whole_mask
+
+    # 確定白質（脳幹・大脳脚/視床下部・脳梁）
+    confirmed_wm = np.isin(aseg_arr, [16, 28, 60, 251, 252, 253, 254, 255]) | cc_mask
+    # 確定灰白質（深部灰白質：視床・基底核・海馬・扁桃体・側坐核）
+    confirmed_gm = np.isin(aseg_arr, [10, 11, 12, 13, 17, 18, 26, 49, 50, 51, 52, 53, 54, 58])
+    # 小脳領域
+    is_cb = np.isin(aseg_arr, [7, 8, 46, 47])
+    is_cb_wm_label = np.isin(aseg_arr, [7, 46])
+
+    if CUT_USE_T1_REFINEMENT:
+        # 大脳（確定白質・確定灰白質・小脳以外）はT1信号で直接GM/WM分離（皮質形成異常を忠実再現）
+        cerebrum_zone = solid_brain & (~confirmed_wm) & (~confirmed_gm) & (~is_cb)
+        cerebrum_wm = cerebrum_zone & (t1_arr >= gm_wm_thresh) & (~outer_shell)
+
+        # 小脳は小脳白質近傍1.0mm内でT1信号併用（小脳活樹 arbor vitae を鮮明に抽出）
+        if np.any(is_cb_wm_label):
+            cbw_img = sitk.GetImageFromArray(is_cb_wm_label.astype(np.uint8))
+            cbw_img.CopyInformation(t1_hi)
+            dist_cbw = sitk.GetArrayFromImage(
+                sitk.SignedMaurerDistanceMap(cbw_img, insideIsPositive=True, squaredDistance=False, useImageSpacing=True)
+            )
+            cb_wm_zone = is_cb & (dist_cbw >= -1.0)
+            del cbw_img, dist_cbw
+        else:
+            cb_wm_zone = is_cb
+        cb_wm = cb_wm_zone & (t1_arr >= cb_gm_wm_thresh) & (~outer_shell)
+        del cerebrum_zone, cb_wm_zone
+    else:
+        cerebrum_wm = np.isin(aseg_arr, [2, 41, 77]) & (~confirmed_gm) & (~outer_shell)
+        cb_wm = is_cb_wm_label
+
+    wm_mask = (confirmed_wm | cerebrum_wm | cb_wm) & solid_brain & (~confirmed_gm)
+    del confirmed_wm, confirmed_gm, is_cb, is_cb_wm_label, cerebrum_wm, cb_wm, outer_shell, cc_mask, t1_arr, aseg_arr
+
+    # 微小ノイズ粒（約6 mm^3 未満）を整理（異所性灰白質など有意な構造は確実に保持）
+    min_part_vox = max(20, int(round(6.0 / vox_vol)))
+    wm_mask = remove_small_components(wm_mask, min_part_vox) & solid_brain
+    gm_mask = remove_small_components(solid_brain & (~wm_mask), min_part_vox) & solid_brain
+    wm_mask = solid_brain & (~gm_mask)
+    del gm_mask
+
+    # 8. 連続場（暗黙的CSG）による隙間ゼロの3モデル抽出
+    smooth_sigma = max(0.20, 0.50 * float(CUT_MODEL_SPACING))
+    sb_img = sitk.GetImageFromArray(solid_brain.astype(np.float32))
+    sb_img.CopyInformation(t1_hi)
+    solid_s = sitk.GetArrayFromImage(sitk.SmoothingRecursiveGaussian(sb_img, smooth_sigma))
+    del sb_img, solid_brain
+
+    wm_img = sitk.GetImageFromArray(wm_mask.astype(np.float32))
+    wm_img.CopyInformation(t1_hi)
+    wm_s = sitk.GetArrayFromImage(sitk.SmoothingRecursiveGaussian(wm_img, smooth_sigma))
+    del wm_img, wm_mask
+
+    # ① 脳室くり抜き済みカット用統合STL
+    print("  -> ① 脳室くり抜き統合STL (CutReady_WholeBrain_HollowVentricles.stl) を抽出中...")
+    solid_field_img = sitk.GetImageFromArray(solid_s.astype(np.float32))
+    solid_field_img.CopyInformation(t1_hi)
+    hollow_poly = polish_cut_mesh(
+        extract_isosurface_lps(solid_field_img, 0.5),
+        taubin_iter=CUT_TAUBIN_ITERATIONS,
+        pass_band=TAUBIN_PASSBAND,
+        decimate=DECIMATE_REDUCTION,
+    )
+    write_stl(hollow_poly, os.path.join(cut_dir, "CutReady_WholeBrain_HollowVentricles.stl"))
+    del solid_field_img, hollow_poly
+
+    # ②-1 灰白質パーツSTL（min(solid_s, 1 - wm_s) により脳表・脳室壁・GM/WM境界が厳密一致）
+    print("  -> ②-1 灰白質STL (CutReady_GrayMatter.stl) を抽出中...")
+    gm_field = np.minimum(solid_s, 1.0 - wm_s).astype(np.float32)
+    gm_field_img = sitk.GetImageFromArray(gm_field)
+    gm_field_img.CopyInformation(t1_hi)
+    gm_poly = polish_cut_mesh(
+        extract_isosurface_lps(gm_field_img, 0.5),
+        taubin_iter=CUT_TAUBIN_ITERATIONS,
+        pass_band=TAUBIN_PASSBAND,
+        decimate=DECIMATE_REDUCTION,
+    )
+    write_stl(gm_poly, os.path.join(cut_dir, "CutReady_GrayMatter.stl"))
+    del gm_field, gm_field_img, gm_poly
+
+    # ②-2 白質パーツSTL（GM/WM境界面のみ +0.03 ≒ 約0.04mm 微小噛み合わせでマルチカラー剥がれ防止）
+    print("  -> ②-2 白質STL (CutReady_WhiteMatter.stl) を抽出中...")
+    wm_field = np.minimum(solid_s, wm_s + 0.03).astype(np.float32)
+    wm_field_img = sitk.GetImageFromArray(wm_field)
+    wm_field_img.CopyInformation(t1_hi)
+    wm_poly = polish_cut_mesh(
+        extract_isosurface_lps(wm_field_img, 0.5),
+        taubin_iter=CUT_TAUBIN_ITERATIONS,
+        pass_band=TAUBIN_PASSBAND,
+        decimate=DECIMATE_REDUCTION,
+    )
+    write_stl(wm_poly, os.path.join(cut_dir, "CutReady_WhiteMatter.stl"))
+    del wm_field, wm_field_img, wm_poly, solid_s, wm_s, t1_hi
+    gc.collect()
 
 
 def decimate_part_for_glb(part_poly, reduction):
@@ -941,7 +1344,7 @@ def process_subject(subject_dir, output_dir):
     # パートA：小脳＋脳幹（＋大脳脚/視床下部接合 ＋ 薄い殻除去 ＋ CerebNet溝彫り）
     # --------------------------------------------------------------------------
     vdc_note = "＋大脳脚・視床下部接合" if JOIN_VENTRAL_DC else ""
-    print(f"  [1/5] 小脳＋脳幹（クリーニング＋CerebNet溝彫り{vdc_note}）を処理中...")
+    print(f"  [1/6] 小脳＋脳幹（クリーニング＋CerebNet溝彫り{vdc_note}）を処理中...")
     cb_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, [7, 8, 46, 47]).astype(np.uint8))
     cb_img.CopyInformation(t1_hi)
     bs_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, bs_labels).astype(np.uint8))
@@ -1018,7 +1421,7 @@ def process_subject(subject_dir, output_dir):
     # --------------------------------------------------------------------------
     # パートB：左右の海馬・扁桃体 ＋ 脳梁（左右大脳半球の上部ロック用ジョイント）
     # --------------------------------------------------------------------------
-    print("  [2/5] 左右の海馬・扁桃体および脳梁ジョイントを処理中...")
+    print("  [2/6] 左右の海馬・扁桃体および脳梁ジョイントを処理中...")
     ha_polys = []
     for side, labels in [("L", [17, 18]), ("R", [53, 54])]:
         ha_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, labels).astype(np.uint8))
@@ -1044,17 +1447,21 @@ def process_subject(subject_dir, output_dir):
     subcortical_poly = append_meshes([cb_bs_poly] + ha_polys)
     write_stl(subcortical_poly, os.path.join(output_dir, "AutoBrain_ALL_Combined.stl"))
 
-    # 脳梁ジョイント（parts/ へ個別保存し、WholeBrain_Combined.stl / GLB / 動画に統合）
+    # 脳梁ジョイント（parts/ へ個別保存し、WholeBrain_Combined.stl / GLB / 動画 / 断面モデルに統合）
     cc_poly = None
     if ADD_CORPUS_CALLOSUM_JOINT:
         cc_poly = build_corpus_callosum_mesh(subject_dir, t1_img, aseg_img, aseg_path)
         if cc_poly is not None:
             write_stl(cc_poly, os.path.join(parts_dir, "AutoBrain_CorpusCallosum.stl"))
 
+    # パートA・Bの中間配列を先に解放（後続の断面モデル生成のピークメモリ削減）
+    del t1_hi_arr, aseg_hi_arr, t1_cb_bs_arr, t1_crop, aseg_crop, cereb_crop, t1_hi, aseg_hi, aseg_full
+    gc.collect()
+
     # --------------------------------------------------------------------------
     # パートC：大脳 lh.pial / rh.pial のSTL出力 ＋ 全脳統合STL出力
     # --------------------------------------------------------------------------
-    print("  [3/5] 大脳 lh.pial / rh.pial および全脳統合STLを処理中...")
+    print("  [3/6] 大脳 lh.pial / rh.pial および全脳統合STLを処理中...")
     whole_parts = [cb_bs_poly] + ha_polys
     if cc_poly is not None:
         whole_parts.append(cc_poly)
@@ -1072,10 +1479,25 @@ def process_subject(subject_dir, output_dir):
         write_stl(whole_poly, os.path.join(output_dir, "WholeBrain_Combined.stl"))
 
     # --------------------------------------------------------------------------
-    # パートD：PowerPoint用 軽量ライトグレーGLB出力
+    # パートD：断面カット用モデル（①脳室くり抜き統合 ＋ ②灰白質/白質2パーツ分離）
+    # --------------------------------------------------------------------------
+    if EXPORT_CUT_MODELS:
+        print("  [4/6] 断面カット用STL (脳室くり抜き統合 ＋ 灰白質/白質2パーツ) を生成中...")
+        build_cut_ready_models(
+            t1_img=t1_img,
+            aseg_img=aseg_img,
+            whole_parts=whole_parts,
+            cc_poly=cc_poly,
+            cut_dir=os.path.join(output_dir, "cut_models"),
+        )
+    else:
+        print("  [4/6] 断面カット用STLスキップ (EXPORT_CUT_MODELS=False)")
+
+    # --------------------------------------------------------------------------
+    # パートE：PowerPoint用 軽量ライトグレーGLB出力
     # --------------------------------------------------------------------------
     if EXPORT_LIGHT_GLB:
-        print("  [4/5] パワポ用軽量GLB (WholeBrain_light.glb) を生成中...")
+        print("  [5/6] パワポ用軽量GLB (WholeBrain_light.glb) を生成中...")
         total_faces = sum(p.GetNumberOfCells() for p in whole_parts)
         if total_faces > int(GLB_TARGET_FACES):
             target_reduction = 1.0 - (float(GLB_TARGET_FACES) / float(total_faces))
@@ -1085,26 +1507,26 @@ def process_subject(subject_dir, output_dir):
             light_poly = whole_poly
         write_glb(light_poly, os.path.join(output_dir, "WholeBrain_light.glb"))
     else:
-        print("  [4/5] GLB出力スキップ (EXPORT_LIGHT_GLB=False)")
+        print("  [5/6] GLB出力スキップ (EXPORT_LIGHT_GLB=False)")
 
     # --------------------------------------------------------------------------
-    # パートE：ライトグレー360度回転 MP4 ＆ note用GIF 生成
+    # パートF：ライトグレー360度回転 MP4 ＆ note用GIF 生成
     # --------------------------------------------------------------------------
     if RENDER_SPIN_MEDIA:
-        print("  [5/5] 回転アニメーション (MP4 / note用GIF) を生成中...")
+        print("  [6/6] 回転アニメーション (MP4 / note用GIF) を生成中...")
         render_spin_media(
             whole_poly,
             os.path.join(output_dir, "brain_spin.mp4"),
             os.path.join(output_dir, "brain_spin_note.gif"),
         )
     else:
-        print("  [5/5] 回転アニメーション生成スキップ (RENDER_SPIN_MEDIA=False)")
+        print("  [6/6] 回転アニメーション生成スキップ (RENDER_SPIN_MEDIA=False)")
 
     print(f"=== 完了: {output_dir} ===\n")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="FastSurfer出力から3Dプリント用脳STL・軽量GLB・回転動画を自動生成")
+    parser = argparse.ArgumentParser(description="FastSurfer出力から3Dプリント用脳STL・断面用2色STL・軽量GLB・回転動画を自動生成")
     parser.add_argument("--subject_dir", required=True, help="FastSurfer症例出力ディレクトリ")
     parser.add_argument("--output_dir", required=True, help="STL・メディア出力先ディレクトリ")
     args = parser.parse_args()
