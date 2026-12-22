@@ -55,6 +55,12 @@ CEREB_DILATE_MM = 0.3         # 小脳マスクの外側膨張量 [mm]
 BRAINSTEM_DILATE_MM = 1.2     # 脳幹マスクの外側膨張量 [mm]
 THRESHOLD = None              # Noneで自動算出
 
+# 3Dプリント強度向上のための解剖学的ジョイント（推奨: どちらもTrue）
+JOIN_VENTRAL_DC = True        # True: 脳幹に大脳脚上部・視床下部(28,60)を含め大脳底面へ強固に接合
+ADD_CORPUS_CALLOSUM_JOINT = True  # True: 脳梁(251-255)を抽出し左右大脳半球を上側でもロック
+CC_EXPAND_MM = 0.6            # 脳梁の左右大脳内側壁への食い込み膨張量 [mm]（0.4〜0.8推奨）
+CC_SMOOTH_SIGMA = 0.6         # 脳梁の表面平滑化 [mm]
+
 # 辺縁の薄い殻・浮遊ゴミの自動除去
 CLEAN_OPEN_MM = 0.8           # 薄い膜・細いブリッジを切断する収縮量 [mm]
 CLEAN_MARGIN_MM = 0.35        # コア再展開時の表面保護マージン [mm]
@@ -66,7 +72,7 @@ GROOVE_SIGMA_MM = 0.55
 GROOVE_STRENGTH = 0.78
 
 # 左右の海馬・扁桃体
-HIPPO_EXPAND_MM = 0.3
+HIPPO_EXPAND_MM = 0.5         # 縮小プリント時でも大脳から脱落しない密着膨張量 [mm]（厳密形状なら0.0）
 HIPPO_SMOOTH_SIGMA = 0.6
 
 # メッシュ仕上げ（非収縮 Taubin スムージング）
@@ -78,7 +84,7 @@ DECIMATE_REDUCTION = 0.0      # STL自体のポリゴン削減率（0.0=削減�
 # ------------------------------------------------------------------------------
 # 【拡張出力】全脳統合STL / パワポ用軽量GLB / 回転MP4・note用GIF
 # ------------------------------------------------------------------------------
-EXPORT_WHOLE_STL = True       # WholeBrain_Combined.stl（左右大脳＋小脳＋脳幹＋海馬扁桃体）
+EXPORT_WHOLE_STL = True       # WholeBrain_Combined.stl（左右大脳＋小脳＋脳幹＋海馬扁桃体＋脳梁）
 EXPORT_LIGHT_GLB = True       # WholeBrain_light.glb（PowerPoint 3D埋め込み用・ライトグレー）
 RENDER_SPIN_MEDIA = True      # brain_spin.mp4（パワポ・LINE用）＋ brain_spin_note.gif（note用）
 
@@ -274,13 +280,104 @@ def append_meshes(polys):
     return cleaner.GetOutput()
 
 
+def build_corpus_callosum_mesh(subject_dir, ref_t1_img, fallback_aseg_img, fallback_aseg_path):
+    """
+    mri/aseg.mgz 等から脳梁(251〜255)を独立クロップ＋0.5mm化して抽出し、
+    左右大脳半球を上側でも強固に繋ぐ内部ジョイントメッシュを返す。
+    ラベルが無い場合はエラーにせず None を返す。
+    """
+    cc_ids = [251, 252, 253, 254, 255]
+    candidates = [
+        os.path.join(subject_dir, "mri/aseg.mgz"),
+        os.path.join(subject_dir, "mri/aparc+aseg.mgz"),
+        fallback_aseg_path,
+    ]
+    checked = set()
+    cc_source_img = None
+    cc_source_rel = None
+
+    for path in candidates:
+        if not path or not os.path.exists(path):
+            continue
+        norm = os.path.abspath(path)
+        if norm in checked:
+            continue
+        checked.add(norm)
+
+        if fallback_aseg_path and norm == os.path.abspath(fallback_aseg_path):
+            img = fallback_aseg_img
+        else:
+            img = resample_to_ref(
+                nib_to_sitk_lps(nib.load(path), dtype=np.int32),
+                ref_t1_img,
+                sitk.sitkNearestNeighbor,
+                sitk.sitkInt32,
+            )
+        arr = sitk.GetArrayViewFromImage(img)
+        if np.any(np.isin(arr, cc_ids)):
+            cc_source_img = img
+            cc_source_rel = os.path.relpath(path, subject_dir)
+            break
+
+    if cc_source_img is None:
+        print("  -> [注意] 脳梁ラベル(251-255)が見つかりませんでした（脳梁ジョイントをスキップ）。")
+        return None
+
+    cc_full = sitk.GetArrayFromImage(cc_source_img)
+    cc_mask = np.isin(cc_full, cc_ids)
+    coords = np.argwhere(cc_mask)
+    pad = 6
+    z0, y0, x0 = np.maximum(coords.min(axis=0) - pad, 0)
+    z1, y1, x1 = np.minimum(coords.max(axis=0) + pad + 1, cc_full.shape)
+    roi_index = [int(x0), int(y0), int(z0)]
+    roi_size = [int(x1 - x0), int(y1 - y0), int(z1 - z0)]
+
+    cc_crop = sitk.RegionOfInterest(cc_source_img, size=roi_size, index=roi_index)
+    orig_size = cc_crop.GetSize()
+    orig_spacing = cc_crop.GetSpacing()
+    new_spacing = [float(UPSAMPLE_SPACING)] * 3
+    new_size = [max(2, int(round(osz * osp / nsp))) for osz, osp, nsp in zip(orig_size, orig_spacing, new_spacing)]
+
+    cc_hi = sitk.Resample(
+        cc_crop, new_size, sitk.Transform(), sitk.sitkNearestNeighbor,
+        cc_crop.GetOrigin(), new_spacing, cc_crop.GetDirection(), 0, sitk.sitkInt32
+    )
+    cc_bin_arr = np.isin(sitk.GetArrayFromImage(cc_hi), cc_ids).astype(np.uint8)
+    cc_bin_img = sitk.GetImageFromArray(cc_bin_arr)
+    cc_bin_img.CopyInformation(cc_hi)
+
+    cc_clean = sitk.Cast(sitk.RelabelComponent(sitk.ConnectedComponent(cc_bin_img), 50) > 0, sitk.sitkUInt8)
+    if sitk.GetArrayViewFromImage(cc_clean).max() == 0:
+        cc_clean = cc_bin_img
+    if sitk.GetArrayViewFromImage(cc_clean).max() == 0:
+        return None
+
+    if CC_EXPAND_MM > 0:
+        dist_cc = sitk.SignedMaurerDistanceMap(
+            cc_clean, insideIsPositive=True, squaredDistance=False, useImageSpacing=True
+        )
+        cc_clean = sitk.Cast(dist_cc >= -float(CC_EXPAND_MM), sitk.sitkUInt8)
+
+    cc_smooth = sitk.SmoothingRecursiveGaussian(sitk.Cast(cc_clean, sitk.sitkFloat32), float(CC_SMOOTH_SIGMA))
+    cc_poly = polish_mesh(
+        extract_isosurface_lps(cc_smooth, 0.5),
+        keep_largest=True,
+        taubin_iter=10,
+        pass_band=TAUBIN_PASSBAND,
+        decimate=DECIMATE_REDUCTION,
+        fill_holes=True,
+    )
+    print(f"  -> 脳梁ジョイントを生成しました (参照: {cc_source_rel}, 膨張: +{CC_EXPAND_MM}mm)")
+    return cc_poly
+
+
 def decimate_part_for_glb(part_poly, reduction):
     """単一パーツごとに体積保持Quadricデシメーション＋外向き法線再計算を行う"""
     n_cells = part_poly.GetNumberOfCells()
     if reduction <= 0.01 or n_cells <= 2000:
         return part_poly
 
-    # 小パーツ（海馬・扁桃体など）が潰れすぎないよう下限2000面を保護
+    # 小パーツ（海馬・扁桃体・脳梁など）が潰れすぎないよう下限2000面を保護
     max_safe_reduction = max(0.0, 1.0 - (2000.0 / float(n_cells)))
     actual_reduction = min(float(reduction), max_safe_reduction, 0.92)
     if actual_reduction <= 0.01:
@@ -788,12 +885,13 @@ def process_subject(subject_dir, output_dir):
         else None
     )
 
-    # 3. バウンディングボックスでクロップ
+    # 3. バウンディングボックスでクロップ（小脳＋脳幹＋VentralDC＋海馬・扁桃体）
     aseg_full = sitk.GetArrayFromImage(aseg_img)
-    target_ids = [7, 8, 16, 17, 18, 46, 47, 53, 54]
+    bs_labels = [16, 28, 60] if JOIN_VENTRAL_DC else [16]
+    target_ids = [7, 8, 17, 18, 46, 47, 53, 54] + bs_labels
     target_mask = np.isin(aseg_full, target_ids)
     if not np.any(target_mask):
-        raise RuntimeError("対象ラベル（7,8,16,17,18,46,47,53,54）が見つかりません。")
+        raise RuntimeError("対象ラベル（小脳・脳幹・海馬・扁桃体）が見つかりません。")
 
     coords = np.argwhere(target_mask)
     pad = 8
@@ -826,7 +924,7 @@ def process_subject(subject_dir, output_dir):
     orig_size = t1_crop.GetSize()
     orig_spacing = t1_crop.GetSpacing()
     new_spacing = [float(UPSAMPLE_SPACING)] * 3
-    new_size = [int(round(osz * osp / nsp)) for osz, osp, nsp in zip(orig_size, orig_spacing, new_spacing)]
+    new_size = [max(2, int(round(osz * osp / nsp))) for osz, osp, nsp in zip(orig_size, orig_spacing, new_spacing)]
 
     t1_hi = sitk.Resample(
         t1_crop, new_size, sitk.Transform(), sitk.sitkBSpline,
@@ -840,12 +938,13 @@ def process_subject(subject_dir, output_dir):
     aseg_hi_arr = sitk.GetArrayFromImage(aseg_hi)
 
     # --------------------------------------------------------------------------
-    # パートA：小脳＋脳幹（部位別マスク ＋ 薄い殻除去 ＋ CerebNet溝彫り）
+    # パートA：小脳＋脳幹（＋大脳脚/視床下部接合 ＋ 薄い殻除去 ＋ CerebNet溝彫り）
     # --------------------------------------------------------------------------
-    print("  [1/5] 小脳＋脳幹（クリーニング＋CerebNet溝彫り）を処理中...")
+    vdc_note = "＋大脳脚・視床下部接合" if JOIN_VENTRAL_DC else ""
+    print(f"  [1/5] 小脳＋脳幹（クリーニング＋CerebNet溝彫り{vdc_note}）を処理中...")
     cb_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, [7, 8, 46, 47]).astype(np.uint8))
     cb_img.CopyInformation(t1_hi)
-    bs_img = sitk.GetImageFromArray((aseg_hi_arr == 16).astype(np.uint8))
+    bs_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, bs_labels).astype(np.uint8))
     bs_img.CopyInformation(t1_hi)
 
     dist_cb = sitk.SignedMaurerDistanceMap(cb_img, insideIsPositive=True, squaredDistance=False, useImageSpacing=True)
@@ -854,7 +953,10 @@ def process_subject(subject_dir, output_dir):
         sitk.GetArrayFromImage(dist_bs) >= -float(BRAINSTEM_DILATE_MM)
     )
 
+    # 大脳脚・視床下部接合時は、直上の視床(10,49)方向へも1.2mmアンカー食い込みを許可
     allowed_ids = [0, 4, 5, 7, 8, 14, 15, 16, 24, 43, 44, 46, 47, 72]
+    if JOIN_VENTRAL_DC:
+        allowed_ids += [28, 60, 10, 49]
     other_tissue = ~np.isin(aseg_hi_arr, allowed_ids)
     cutout_img = sitk.GetImageFromArray((dilated & (~other_tissue)).astype(np.float32))
     cutout_img.CopyInformation(t1_hi)
@@ -914,14 +1016,16 @@ def process_subject(subject_dir, output_dir):
     write_stl(cb_bs_poly, os.path.join(parts_dir, "AutoBrain_Cerebellum_Brainstem.stl"))
 
     # --------------------------------------------------------------------------
-    # パートB：左右の海馬・扁桃体
+    # パートB：左右の海馬・扁桃体 ＋ 脳梁（左右大脳半球の上部ロック用ジョイント）
     # --------------------------------------------------------------------------
-    print("  [2/5] 左右の海馬・扁桃体を処理中...")
+    print("  [2/5] 左右の海馬・扁桃体および脳梁ジョイントを処理中...")
     ha_polys = []
     for side, labels in [("L", [17, 18]), ("R", [53, 54])]:
         ha_img = sitk.GetImageFromArray(np.isin(aseg_hi_arr, labels).astype(np.uint8))
         ha_img.CopyInformation(t1_hi)
         ha_clean = sitk.Cast(sitk.RelabelComponent(sitk.ConnectedComponent(ha_img), 50) > 0, sitk.sitkUInt8)
+        if sitk.GetArrayViewFromImage(ha_clean).max() == 0:
+            ha_clean = ha_img
         if HIPPO_EXPAND_MM > 0:
             dist_ha = sitk.SignedMaurerDistanceMap(ha_clean, insideIsPositive=True, squaredDistance=False, useImageSpacing=True)
             ha_clean = sitk.Cast(dist_ha >= -float(HIPPO_EXPAND_MM), sitk.sitkUInt8)
@@ -936,15 +1040,25 @@ def process_subject(subject_dir, output_dir):
         write_stl(ha_poly, os.path.join(parts_dir, f"AutoBrain_Hippo_Amyg_{side}.stl"))
         ha_polys.append(ha_poly)
 
-    # 小脳＋脳幹＋海馬・扁桃体の統合STL出力
+    # 小脳＋脳幹（大脳脚・視床下部含む）＋海馬・扁桃体の統合STL出力
     subcortical_poly = append_meshes([cb_bs_poly] + ha_polys)
     write_stl(subcortical_poly, os.path.join(output_dir, "AutoBrain_ALL_Combined.stl"))
+
+    # 脳梁ジョイント（parts/ へ個別保存し、WholeBrain_Combined.stl / GLB / 動画に統合）
+    cc_poly = None
+    if ADD_CORPUS_CALLOSUM_JOINT:
+        cc_poly = build_corpus_callosum_mesh(subject_dir, t1_img, aseg_img, aseg_path)
+        if cc_poly is not None:
+            write_stl(cc_poly, os.path.join(parts_dir, "AutoBrain_CorpusCallosum.stl"))
 
     # --------------------------------------------------------------------------
     # パートC：大脳 lh.pial / rh.pial のSTL出力 ＋ 全脳統合STL出力
     # --------------------------------------------------------------------------
     print("  [3/5] 大脳 lh.pial / rh.pial および全脳統合STLを処理中...")
     whole_parts = [cb_bs_poly] + ha_polys
+    if cc_poly is not None:
+        whole_parts.append(cc_poly)
+
     for hemi, ppath in [("lh_pial.stl", lh_pial_path), ("rh_pial.stl", rh_pial_path)]:
         if ppath:
             pial_poly = convert_pial_to_lps_poly(ppath, t1_nib)

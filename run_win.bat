@@ -4,7 +4,7 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 REM === Settings ===
-REM To pin FastSurfer strictly, set FASTSURFER_IMAGE_CPU / GPU to a verified version tag
+REM Pinned to verified FastSurfer v2.6.1 tags
 set "USE_GPU=0"
 set "THREADS=4"
 set "FASTSURFER_IMAGE_CPU=deepmi/fastsurfer:cpu-v2.6.1"
