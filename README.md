@@ -2,13 +2,14 @@
 
 頭部単純MRI（3D T1WI）の **DICOMフォルダ** または **NIfTIファイル** を `input/` に入れるだけで、**FastSurfer による脳解析から 3Dプリント用STL・断面観察用2色STL（脳室くり抜き済み）・PowerPoint用軽量GLB・回転アニメーション（MP4 / note用GIF）の書き出しまでを全自動実行**するDockerパイプラインです。
 
-さらに、生成済みのSTLデータをそのまま活用できる **5つの専用スタジオツール** を同梱しており、Mac / Windows それぞれ **統合ランチャー1本（`Start_Mac.command` / `Start_Win.bat`）** から全機能をメニュー選択で呼び出せます。
+さらに、生成済みのSTLデータをそのまま活用できる **6つの専用スタジオツール** と **モニター上展示用OpenSCADデータ（`cad/`）** を同梱しており、Mac / Windows それぞれ **統合ランチャー1本（`Start_Mac.command` / `Start_Win.bat`）** から全機能をメニュー選択で呼び出せます。
 
 1. **カスタム動画・GIFスタジオ（`scripts/render_videos.py`）**：左右傾きを自動補正した小脳萎縮観察回転・縦回転・仏壇開き（両扉）・本型観音開き・スライド半割など全11種の MP4 / note用GIF を1本10〜20秒で生成
 2. **経時萎縮 3D動画スタジオ（`scripts/render_longitudinal.py`）**：同一患者の複数時点MRIを6自由度剛体位置合わせし、2×2マルチパネル＋単画面で萎縮の進行を可視化（初回ゴースト・年齢／経過年数表示切替対応）
 3. **専用フローティング台座生成（`scripts/generate_stand.py`）**：40%縮小や100%実寸など任意の縮小率に合わせて、萎縮脳・術後脳にもフィットするサポート不要の3点トライポッド台座を自動生成
 4. **仏壇開きメロンパン入れ生成（`scripts/generate_melonpan_case.py`）**：包装メロンパンをそのまま収納できる仏壇開き脳ケース（赤道密着フラッシュ蝶番・ネオジム磁石ポケット・`φ164 mm` スイープスタンド・D断面ピン一式）を自動生成
 5. **マトリョーシカ入れ子脳生成（`scripts/generate_nested_brain.py`）**：メロンパン入れ内部の空洞にぴったり収まり、開くと中からもう1つの脳が現れる入れ子用ミニ脳STLを自動生成
+6. **モニター上ギャラリー用 脳STL生成（`scripts/generate_monitor_brain.py` ＋ `cad/`）**：接着剤・ネジ不要の汎用スリムレール（360°回転円形ピン式）に症例を並べて飾れる30%全脳・2色カット脳STLを自動生成
 
 3D Slicer や Blender などのGUIソフトを手動操作する必要はありません。Mac / Windows のどちらでも同じ品質のモデルとアニメーションを出力できます。
 
@@ -25,6 +26,10 @@ brain3d-stl-pipeline/
 ├── .gitignore                 ← 医用画像・出力STL・license.txt をGit管理から除外
 ├── README.md
 ├── input/                     ← DICOMフォルダまたはNIfTIファイルの投入先
+├── cad/                       ← モニター上ギャラリー用 汎用レール一式（OpenSCAD）
+│   ├── monitor_rail.scad      ← 連結式スリムレール（3スロット×58mm・45°ラチェット溝）
+│   ├── monitor_rear_foot.scad ← ツールレス背面調整脚×2（5〜45mm厚・曲面背面対応）
+│   └── monitor_pins.scad      ← 360°回転ピン×6（平置き高強度・軸位断用40°前傾ピン切替可）
 └── scripts/                   ← 各機能のPythonスクリプト本体
     ├── convert_dicom.py
     ├── generate_stls.py
@@ -32,7 +37,8 @@ brain3d-stl-pipeline/
     ├── render_longitudinal.py
     ├── generate_stand.py
     ├── generate_melonpan_case.py
-    └── generate_nested_brain.py
+    ├── generate_nested_brain.py
+    └── generate_monitor_brain.py
 ```
 
 ---
@@ -66,6 +72,7 @@ brain3d-stl-pipeline/
 * **`output/longitudinal/<患者ID>/`**：経時萎縮 3D動画スタジオ（メニュー `[3]`）
 * **`output/<症例名>/stands/`**：専用フローティング台座STL ＆ 4面プレビューPNG（メニュー `[4]`）
 * **`output/<症例名>/melonpan_case/`**：仏壇開きメロンパン入れ全5パーツSTL・マトリョーシカ入れ子脳STL ＆ 4面プレビューPNG（メニュー `[5]` / `[6]`）
+* **`output/<症例名>/monitor_gallery/`**：モニター上ギャラリー用 30%全脳／2色カットSTL ＆ 4面装着プレビューPNG（メニュー `[7]`）
 
 ---
 
@@ -81,7 +88,7 @@ git clone https://github.com/ragsight/brain3d-stl-pipeline.git
 ```
 
 #### 方法B：ブラウザからZIPでダウンロードする
-GitHubページ右上の **`<> Code` → `Download ZIP`** をクリックし、解凍してください。
+GitHubページ右上の **`Code` → `Download ZIP`** をクリックし、解凍してください。
 
 > **【Macで方法B（ZIP）を選んだ方のみ・初回だけ実施】**
 >
@@ -143,6 +150,7 @@ input/
   [4] 専用フローティング台座 STL生成 (40%縮小・100%実寸など任意対応)
   [5] 仏壇開きメロンパン入れ STL一式生成 (ケース＋スタンド＋ピン)
   [6] マトリョーシカ入れ子脳 STL生成 (メロンパン入れ内部専用)
+  [7] モニター上ギャラリー用 脳STL生成 (30%全脳・2色カット／汎用レール対応)
   [b] Dockerコンテナを再ビルド (Dockerfile更新時)
   [q] 終了
 ```
@@ -155,6 +163,8 @@ input/
 ./Start_Mac.command stand --case_dir /stl_out/case01 --scale 40
 ./Start_Mac.command melonpan --case_dir /stl_out/case01 --ballast_recess
 ./Start_Mac.command nested --case_dir /stl_out/case01
+./Start_Mac.command monitor --case_dir /stl_out/case01 --mode whole --scale 30
+./Start_Mac.command monitor --case_dir /stl_out/case01 --mode coronal_2color --scale 30
 ```
 
 ### メイン解析（`[1]`）の所要時間目安（1症例あたり）
@@ -218,6 +228,27 @@ input/
 
 ### メニュー `[6]`：マトリョーシカ入れ子脳生成（`scripts/generate_nested_brain.py`）
 メロンパン入れ（メニュー `[5]`）の空洞にぴったり収まる縮小サイズの脳モデル（底面フラット処理・詳細脳溝保持／スムース切替・自動最適フィット縮尺算出）と 4面プレビューPNG を自動生成します（出力先：`output/<症例名>/melonpan_case/`）。
+
+---
+
+### メニュー `[7]`：モニター上ギャラリー用 脳STL生成（`scripts/generate_monitor_brain.py` ＋ `cad/`）
+モニター上端へ **接着剤・ネジ不要** で固定できる汎用スリムレールに、30%縮小（前後約 `51 mm`・約 `19 g`）の脳モデルをピン直挿しで並べて飾れるギャラリーキットです。症例が増えたら脳モデルだけ印刷して差し替え・増設できます（出力先：`output/<症例名>/monitor_gallery/`）。
+
+#### 1. 脳モデルの生成（メニュー `[7]`）
+* **全脳モード（`whole`・基本推奨）**：正中水平補正＋30%縮小＋3D重心直下へ **360°回転可能な円形ピン穴（`φ4.35 mm`・入口45°面取り・45°円錐天井）** を自動くり抜き。全症例でレールからの浮き（最小 `4.0 mm`）・差し込み深さ（約 `10 mm`）を統一します。
+* **2色カットモード（`coronal_2color` / `scp_oblique_2color` / `sagittal_2color`）**：厚肉ソリッド差分（`Whole_HollowVentricles \ WM`）＋外側皮質最小肉厚保護（`0.62 mm`）＋厳密離散ガウス平滑化（`SURFACE_SMOOTH_VOX = 1.35`）により、30%縮小でも皮質の破れや階段状段差のない滑らかな2色モデル（`*_GM.stl` ＋ `*_WM.stl`）を同時出力します。
+* **印刷設定（脳側）**：積層 `0.16 mm`・壁 `3〜4層`・インフィル `15%`（ジャイロイド）・ツリーサポート（ビルドプレートのみ）。**底面の丸穴（`φ4.35 mm`）だけサポート禁止ペイント** をかけて印刷してください。
+
+#### 2. 汎用レール一式の作成（`cad/*.scad`・すべてサポート完全不要）
+各ファイルを OpenSCAD で開き **`F6`（レンダリング）→ STLエクスポート** するだけで印刷最適な姿勢で出力されます。
+
+| ファイル名 | 内容・特徴 | 推奨印刷設定 |
+|---|---|---|
+| `cad/monitor_rail.scad` | 3スロット×`58 mm` ピッチ（全長 `174 mm`）・前面リップ `4.0 mm`・左右連結ダブテール付き（※単体や右端用は `enable_right_joint = false;`） | 天面下・**マットブラック PLA/PETG**・積層 `0.20 mm`・壁4層・インフィル25%・**サポートOFF** |
+| `cad/monitor_rear_foot.scad` | ツールレス45°ラチェット背面脚×2（`5〜45 mm` 厚・曲面背面対応、自重で自動ロック） | 横倒し・**マットブラック PLA/PETG**・積層 `0.20 mm`・壁4層・インフィル30%・**サポートOFF** |
+| `cad/monitor_pins.scad` | `φ4.0 × 27 mm`（露出 `22 mm`）360°回転ピン×6本。市販 **`φ4.0 × 27 mm` 金属／カーボン丸棒** とも完全互換。軸位断カットを見やすくする **40°前傾ピン** も `num_tilted_pins = 1;` で出力可能 | 平置き・通常PLA/PLA+/PETG（シルクPLA不可）・積層 `0.16 mm`・壁5層・**サポートOFF** |
+
+* **仕上げのコツ：** 前面リップ内側と背面脚先端のフラット面に **`1 mm` 厚の滑り止めゴムテープ** を貼ると、傷防止と横ズレ防止になり安定します。
 
 ---
 
