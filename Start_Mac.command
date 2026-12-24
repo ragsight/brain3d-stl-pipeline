@@ -439,11 +439,14 @@ if [ "$#" -gt 0 ]; then
     6|nested)
       cmd_python_tool "generate_nested_brain.py" 0 "$@"
       ;;
+    7|monitor)
+      cmd_python_tool "generate_monitor_brain.py" 0 "$@"
+      ;;
     b|build)
       ensure_stl_image 1
       ;;
     *)
-      echo "使い方: $0 [run|videos|longitudinal|stand|melonpan|nested|build] [各ツールへのオプション...]"
+      echo "使い方: $0 [run|videos|longitudinal|stand|melonpan|nested|monitor|build] [各ツールへのオプション...]"
       echo "引数なしで実行すると対話メニューが起動します。"
       exit 1
       ;;
@@ -463,6 +466,7 @@ while true; do
   echo "  [4] 専用フローティング台座 STL生成 (40%縮小・100%実寸など任意対応)"
   echo "  [5] 仏壇開きメロンパン入れ STL一式生成 (ケース＋スタンド＋ピン)"
   echo "  [6] マトリョーシカ入れ子脳 STL生成 (メロンパン入れ内部専用)"
+  echo "  [7] モニター上ギャラリー用 脳STL生成 (30%全脳・2色カット／汎用レール対応)"
   echo "  [b] Dockerコンテナを再ビルド (Dockerfile更新時)"
   echo "  [q] 終了"
   echo "============================================================"
@@ -506,6 +510,12 @@ while true; do
       rc=$?
       set -e
       ;;
+    7)
+      set +e
+      cmd_python_tool "generate_monitor_brain.py" 0
+      rc=$?
+      set -e
+      ;;
     b|B)
       set +e
       ensure_stl_image 1
@@ -517,7 +527,7 @@ while true; do
       exit 0
       ;;
     *)
-      echo "[案内] 1〜6、b、または q を入力してください。"
+      echo "[案内] 1〜7、b、または q を入力してください。"
       continue
       ;;
   esac

@@ -58,9 +58,11 @@ if /I "%SUBCMD%"=="5"            (call :CMD_PYTHON_TOOL generate_melonpan_case.p
 if /I "%SUBCMD%"=="melonpan"     (call :CMD_PYTHON_TOOL generate_melonpan_case.py 0 & exit /b !errorlevel!)
 if /I "%SUBCMD%"=="6"            (call :CMD_PYTHON_TOOL generate_nested_brain.py 0 & exit /b !errorlevel!)
 if /I "%SUBCMD%"=="nested"       (call :CMD_PYTHON_TOOL generate_nested_brain.py 0 & exit /b !errorlevel!)
+if /I "%SUBCMD%"=="7"            (call :CMD_PYTHON_TOOL generate_monitor_brain.py 0 & exit /b !errorlevel!)
+if /I "%SUBCMD%"=="monitor"      (call :CMD_PYTHON_TOOL generate_monitor_brain.py 0 & exit /b !errorlevel!)
 if /I "%SUBCMD%"=="b"            (call :ENSURE_STL_IMAGE 1 & exit /b !errorlevel!)
 if /I "%SUBCMD%"=="build"        (call :ENSURE_STL_IMAGE 1 & exit /b !errorlevel!)
-echo Usage: Start_Win.bat [run^|videos^|longitudinal^|stand^|melonpan^|nested^|build] [options...]
+echo Usage: Start_Win.bat [run^|videos^|longitudinal^|stand^|melonpan^|nested^|monitor^|build] [options...]
 echo Run without arguments to open the interactive menu.
 exit /b 1
 
@@ -76,6 +78,7 @@ echo   [3] Longitudinal 3D Atrophy Video / GIF Studio (Multi-timepoint)
 echo   [4] Custom Floating Tripod Brain Stand STL (40%% / 100%% / any scale)
 echo   [5] Melonpan Brain Case STL Kit (Altar Case + Stand + Pins)
 echo   [6] Nested Matryoshka Brain STL (Fits inside Melonpan Case)
+echo   [7] Monitor-Top Gallery Brain STL (30%% Whole / 2-Color Cut for Rail)
 echo   [b] Rebuild Docker Container Image (when Dockerfile changes)
 echo   [q] Quit
 echo ============================================================
@@ -106,11 +109,14 @@ if "!MENU_CHOICE!"=="1" (
 ) else if "!MENU_CHOICE!"=="6" (
   call :CMD_PYTHON_TOOL generate_nested_brain.py 0
   set "LAST_RC=!errorlevel!"
+) else if "!MENU_CHOICE!"=="7" (
+  call :CMD_PYTHON_TOOL generate_monitor_brain.py 0
+  set "LAST_RC=!errorlevel!"
 ) else if /I "!MENU_CHOICE!"=="b" (
   call :ENSURE_STL_IMAGE 1
   set "LAST_RC=!errorlevel!"
 ) else (
-  echo [INFO] Please enter 1-6, b, or q.
+  echo [INFO] Please enter 1-7, b, or q.
   goto :MAIN_MENU
 )
 
