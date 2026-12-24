@@ -1,4 +1,4 @@
-FROM --platform=linux/amd64 python:3.11-slim-bookworm
+FROM python:3.11-slim-bookworm
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -25,7 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 実機検証済みの全Pythonパッケージ（間接依存含む）を完全固定
 RUN pip install --no-cache-dir \
     contourpy==1.3.3 \
-    cycler==1.2.1 \
+    cycler==0.12.1 \
     fonttools==4.69.1 \
     importlib_resources==7.1.0 \
     kiwisolver==1.5.1 \
