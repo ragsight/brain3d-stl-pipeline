@@ -38,6 +38,7 @@ for d in output/*/; do
   d="${d%/}"
   sid="$(basename "$d")"
   [[ "$sid" == .* ]] && continue
+  [[ "$sid" == .* || "$sid" == "longitudinal" ]] && continue
   CASES+=("$sid")
 done
 

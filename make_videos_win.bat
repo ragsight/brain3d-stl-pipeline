@@ -33,8 +33,10 @@ set /a CNT=0
 for /d %%D in ("output\*") do (
   set "SID=%%~nxD"
   if not "!SID:~0,1!"=="." (
-    set /a CNT+=1
-    set "CASE_!CNT!=!SID!"
+    if /i not "!SID!"=="longitudinal" (
+      set /a CNT+=1
+      set "CASE_!CNT!=!SID!"
+    )
   )
 )
 

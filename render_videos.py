@@ -12,7 +12,7 @@ os.environ.setdefault("VTK_DEFAULT_OPENGL_WINDOW", "vtkOSOpenGLRenderWindow")
 import numpy as np
 
 import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
-from vtkmodules.vtkCommonDataModel import vtkPlane
+from vtkmodules.vtkCommonDataModel import vtkPlane, vtkPolyData
 from vtkmodules.vtkCommonMath import vtkMatrix4x4
 from vtkmodules.vtkCommonTransforms import vtkTransform
 from vtkmodules.vtkFiltersCore import (
@@ -433,22 +433,41 @@ def ensure_point_normals(poly):
     return nf.GetOutput()
 
 
-def align_cap_normals(cap_poly, desired_normal):
-    """断面キャップの三角形巻き順・法線をdesired_normal方向へ厳密に揃える"""
-    if cap_poly is None or cap_poly.GetNumberOfCells() == 0:
+def sanitize_triangles(poly):
+    """
+    点・線・縮退三角形・不要なPointData/CellDataを完全除去し、
+    Polysのみ（GetNumberOfCells == GetNumberOfPolys）の純粋な三角形メッシュを返す。
+    """
+    if poly is None or poly.GetNumberOfCells() == 0:
         return None
 
     tri = vtkTriangleFilter()
-    tri.SetInputData(cap_poly)
+    tri.SetInputData(poly)
     tri.PassLinesOff()
     tri.PassVertsOff()
     tri.Update()
 
     clean = vtkCleanPolyData()
     clean.SetInputData(tri.GetOutput())
+    clean.ConvertPolysToLinesOff()
+    clean.ConvertLinesToPointsOff()
+    clean.ConvertStripsToPolysOn()
+    clean.PointMergingOn()
     clean.Update()
-    mesh = clean.GetOutput()
-    if mesh is None or mesh.GetNumberOfCells() == 0:
+    cleaned = clean.GetOutput()
+    if cleaned is None or cleaned.GetNumberOfPolys() == 0 or cleaned.GetNumberOfPoints() == 0:
+        return None
+
+    out = vtkPolyData()
+    out.SetPoints(cleaned.GetPoints())
+    out.SetPolys(cleaned.GetPolys())
+    return out
+
+
+def align_cap_normals(cap_poly, desired_normal):
+    """断面キャップの三角形巻き順・法線をdesired_normal方向へ厳密に揃える"""
+    mesh = sanitize_triangles(cap_poly)
+    if mesh is None:
         return None
 
     pts = numpy_support.vtk_to_numpy(mesh.GetPoints().GetData()).astype(np.float64)
@@ -482,25 +501,30 @@ def align_cap_normals(cap_poly, desired_normal):
 
 def clip_poly_by_plane(poly, plane_origin, plane_normal, preserve_normals=True):
     """メッシュを平面で pos(dot>=0) / neg(dot<0) の2つへ安全に分割する"""
-    if poly is None or poly.GetNumberOfCells() == 0:
+    if poly is None or poly.GetNumberOfPolys() == 0:
         return None, None
     n = normalize_vec(plane_normal)
     p0 = np.asarray(plane_origin, dtype=np.float64)
+
+    # 点・線および既存PointData/CellDataを分離してPolysのみを渡し、VTKの配列範囲外参照を根本防止
+    clean_in = vtkPolyData()
+    clean_in.SetPoints(poly.GetPoints())
+    clean_in.SetPolys(poly.GetPolys())
 
     plane = vtkPlane()
     plane.SetOrigin(float(p0[0]), float(p0[1]), float(p0[2]))
     plane.SetNormal(float(n[0]), float(n[1]), float(n[2]))
 
     clipper = vtkClipPolyData()
-    clipper.SetInputData(poly)
+    clipper.SetInputData(clean_in)
     clipper.SetClipFunction(plane)
     clipper.GenerateClippedOutputOn()
     clipper.Update()
 
     pos = clipper.GetOutput()
     neg = clipper.GetClippedOutput()
-    pos = pos if (pos is not None and pos.GetNumberOfCells() > 0) else None
-    neg = neg if (neg is not None and neg.GetNumberOfCells() > 0) else None
+    pos = pos if (pos is not None and pos.GetNumberOfPolys() > 0) else None
+    neg = neg if (neg is not None and neg.GetNumberOfPolys() > 0) else None
     if preserve_normals:
         pos = ensure_point_normals(pos)
         neg = ensure_point_normals(neg)
@@ -509,17 +533,21 @@ def clip_poly_by_plane(poly, plane_origin, plane_normal, preserve_normals=True):
 
 def extract_plane_cap(poly, plane_origin, plane_normal):
     """閉曲面と平面の交線から多重穴対応の2D三角形分割キャップを抽出する"""
-    if poly is None or poly.GetNumberOfCells() == 0:
+    if poly is None or poly.GetNumberOfPolys() == 0:
         return None
     n = normalize_vec(plane_normal)
     p0 = np.asarray(plane_origin, dtype=np.float64)
+
+    clean_in = vtkPolyData()
+    clean_in.SetPoints(poly.GetPoints())
+    clean_in.SetPolys(poly.GetPolys())
 
     plane = vtkPlane()
     plane.SetOrigin(float(p0[0]), float(p0[1]), float(p0[2]))
     plane.SetNormal(float(n[0]), float(n[1]), float(n[2]))
 
     cutter = vtkCutter()
-    cutter.SetInputData(poly)
+    cutter.SetInputData(clean_in)
     cutter.SetCutFunction(plane)
     cutter.Update()
     contour = cutter.GetOutput()
@@ -530,7 +558,7 @@ def extract_plane_cap(poly, plane_origin, plane_normal):
     triangulator.SetInputData(contour)
     triangulator.Update()
     raw_cap = triangulator.GetOutput()
-    if raw_cap is None or raw_cap.GetNumberOfCells() == 0:
+    if raw_cap is None or raw_cap.GetNumberOfPolys() == 0:
         return None
     return raw_cap
 
@@ -566,23 +594,41 @@ def clip_mesh_for_double_doors(poly, cut_origin, cut_normal, mid_origin, mid_nor
       - 中央固定側 (A): cut_normal方向 >= 0
       - 画面右扉 (DR): cut_normal方向 < 0 かつ mid_normal方向 >= 0
       - 画面左扉 (DL): cut_normal方向 < 0 かつ mid_normal方向 < 0
-    ※各キャップは必ず元の閉曲面から1回抽出してから平面クリップするため、多重穴(脳室・白質)も100%保持。
+    ※各キャップは元の閉曲面から1回抽出・純粋三角形化してから平面クリップし、最後に法線計算する。
     """
     n = normalize_vec(cut_normal)
     r = normalize_vec(mid_normal)
 
-    shell_a, cap_a, shell_b, cap_b = clip_mesh_with_caps(poly, cut_origin, n, cap_offset_mm=cap_offset_mm)
+    # 1. シェルを属性なしで2段階クリップし、最終パーツのみ法線計算
+    shell_a, shell_b = clip_poly_by_plane(poly, cut_origin, n, preserve_normals=False)
+    shell_dr, shell_dl = clip_poly_by_plane(shell_b, mid_origin, r, preserve_normals=False)
+    shell_a = ensure_point_normals(shell_a)
+    shell_dr = ensure_point_normals(shell_dr)
+    shell_dl = ensure_point_normals(shell_dl)
 
-    shell_dr, shell_dl = clip_poly_by_plane(shell_b, mid_origin, r, preserve_normals=True)
-    cap_cor_dr, cap_cor_dl = clip_poly_by_plane(cap_b, mid_origin, r, preserve_normals=False)
-    cap_cor_dr = align_cap_normals(cap_cor_dr, n) if cap_cor_dr is not None else None
-    cap_cor_dl = align_cap_normals(cap_cor_dl, n) if cap_cor_dl is not None else None
+    # 2. 冠状断キャップ：純粋三角形を先に正中クリップし、その後で法線計算＆オフセット
+    raw_cor = sanitize_triangles(extract_plane_cap(poly, cut_origin, n))
+    cap_a = align_cap_normals(raw_cor, -n) if raw_cor is not None else None
+    raw_cor_dr, raw_cor_dl = clip_poly_by_plane(raw_cor, mid_origin, r, preserve_normals=False)
+    cap_cor_dr = align_cap_normals(raw_cor_dr, n) if raw_cor_dr is not None else None
+    cap_cor_dl = align_cap_normals(raw_cor_dl, n) if raw_cor_dl is not None else None
 
-    raw_sag = extract_plane_cap(poly, mid_origin, r)
-    _, sag_b = clip_poly_by_plane(raw_sag, cut_origin, n, preserve_normals=False)
+    if abs(cap_offset_mm) > 1e-6:
+        off_a = (-n) * float(cap_offset_mm)
+        off_b = n * float(cap_offset_mm)
+        if cap_a is not None:
+            cap_a = translate_poly(cap_a, off_a[0], off_a[1], off_a[2])
+        if cap_cor_dr is not None:
+            cap_cor_dr = translate_poly(cap_cor_dr, off_b[0], off_b[1], off_b[2])
+        if cap_cor_dl is not None:
+            cap_cor_dl = translate_poly(cap_cor_dl, off_b[0], off_b[1], off_b[2])
 
-    cap_sag_dr = align_cap_normals(sag_b, -r) if sag_b is not None else None
-    cap_sag_dl = align_cap_normals(sag_b, r) if sag_b is not None else None
+    # 3. 正中矢状断キャップ：純粋三角形を先に冠状断クリップし、その後で法線計算＆オフセット
+    raw_sag = sanitize_triangles(extract_plane_cap(poly, mid_origin, r))
+    _, raw_sag_b = clip_poly_by_plane(raw_sag, cut_origin, n, preserve_normals=False)
+
+    cap_sag_dr = align_cap_normals(raw_sag_b, -r) if raw_sag_b is not None else None
+    cap_sag_dl = align_cap_normals(raw_sag_b, r) if raw_sag_b is not None else None
     if abs(cap_offset_mm) > 1e-6:
         if cap_sag_dr is not None:
             off_dr = (-r) * float(cap_offset_mm)
