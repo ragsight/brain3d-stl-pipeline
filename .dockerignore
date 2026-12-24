@@ -1,3 +1,5 @@
+# Dockerビルドコンテキストへ送るのは scripts/*.py のみに限定
+# (input/ fastsurfer_out/ output/ .git/ の巨大データ転送を防ぎビルドを高速化)
 *
-!convert_dicom.py
-!generate_stls.py
+!scripts/
+!scripts/*.py

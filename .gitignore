@@ -8,8 +8,9 @@ work_nifti/
 fastsurfer_out/
 output/
 
-# OS固有ファイル
+# OS固有ファイル・Pythonキャッシュ
 .DS_Store
 Thumbs.db
 __pycache__/
 *.pyc
+*.pyo
